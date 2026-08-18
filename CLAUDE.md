@@ -317,6 +317,11 @@ this release, run through:
 
 Delete this section once it's been run through.
 
+## Outstanding work
+
+Known-but-unimplemented work lives in [TODO.md](TODO.md), priority order, with the *why*
+recorded so it can be picked up without re-deriving reasoning.
+
 ## Next steps (see README Roadmap for context)
 
 1. **Code signing** in the release workflow for SmartScreen/SAC.
