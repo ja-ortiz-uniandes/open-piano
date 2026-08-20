@@ -242,7 +242,11 @@ pub fn read_since(offset: u64, max_bytes: usize) -> String {
         return String::new();
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = offset.min(len);
+    // A stale offset from before rotation is *larger* than the fresh file's
+    // length; degrade to the top of the current file (0), not to `len` — the
+    // latter reads zero bytes and silently shows nothing, defeating the whole
+    // point of the fallback.
+    let start = if offset > len { 0 } else { offset };
     if file.seek(SeekFrom::Start(start)).is_err() {
         return String::new();
     }

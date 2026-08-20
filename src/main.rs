@@ -639,6 +639,11 @@ struct PianoApp {
 
     // --- colors (sRGB) ---
     local_color: [u8; 3], // our notes; editable, broadcast to the peer
+    // Set once the user has actually interacted with the color picker.
+    // Distinguishes "never touched, happens to equal DEFAULT_LOCAL_COLOR" from
+    // "deliberately picked the exact same RGB as the default" — the joiner
+    // fallback below must only fire for the former (see its comment).
+    color_customized: bool,
     // The peer's actual chosen color, applied from their `Packet::Color`
     // announcement as soon as it arrives (within one `COLOR_HEARTBEAT`).
     // `DEFAULT_REMOTE_COLOR` is only the placeholder shown before that first
@@ -919,6 +924,7 @@ impl PianoApp {
             pointer_still_since: Instant::now(),
             last_pointer_pos: None,
             local_color: prefs.local_color,
+            color_customized: prefs.local_color != DEFAULT_LOCAL_COLOR,
             remote_color: DEFAULT_REMOTE_COLOR,
             last_color_send: Instant::now(),
             local_name: prefs.local_name.clone(),
@@ -1767,7 +1773,9 @@ impl PianoApp {
             pb.next_segment(&self.synth);
         }
         if ui.button("⏭").on_hover_text("Jump to the end of the piece").clicked() {
-            let end = pb.score.duration_s;
+            // The displayed score's end, not the original score's — in
+            // EvaluationReview that's the (possibly longer) review score.
+            let end = pb.display_score().duration_s;
             pb.jump_to(end, &self.synth);
         }
 
@@ -2509,6 +2517,7 @@ impl PianoApp {
             }
             ui.label("My color:");
             if ui.color_edit_button_srgb(&mut self.local_color).changed() {
+                self.color_customized = true;
                 // Push the change immediately; the heartbeat covers the rest.
                 self.send_color();
                 // Persist as the new default color — debounced, since a picker
@@ -3657,6 +3666,7 @@ impl PianoApp {
             ui.label("My note color:");
             if ui.color_edit_button_srgb(&mut self.prefs.local_color).changed() {
                 self.local_color = self.prefs.local_color;
+                self.color_customized = true;
                 self.send_color();
                 changed = true;
             }
@@ -4353,15 +4363,18 @@ impl PianoApp {
                 // Apply the peer's real color so the same note renders
                 // identically on both screens (golden rule). The one
                 // deterministic exception: if we're the joiner and both sides
-                // are still at the untouched `DEFAULT_LOCAL_COLOR`, we alone
-                // switch to a distinguishable fallback and re-announce it —
-                // `is_host` is symmetric and known identically on both ends,
-                // so this can never race or diverge, and it never fires once
-                // `local_color` has actually changed (from this shift or a
-                // manual pick), so it can't re-trigger mid-session.
+                // are still at the untouched `DEFAULT_LOCAL_COLOR` (never
+                // customized, not just coincidentally equal to it — see
+                // `color_customized`), we alone switch to a distinguishable
+                // fallback and re-announce it — `is_host` is symmetric and
+                // known identically on both ends, so this can never race or
+                // diverge, and it never fires once `local_color` has actually
+                // changed (from this shift or a manual pick), so it can't
+                // re-trigger mid-session.
                 NetEvent::Packet(Packet::Color(rgb)) => {
                     self.remote_color = rgb;
                     if !self.is_host
+                        && !self.color_customized
                         && self.local_color == DEFAULT_LOCAL_COLOR
                         && rgb == DEFAULT_LOCAL_COLOR
                     {

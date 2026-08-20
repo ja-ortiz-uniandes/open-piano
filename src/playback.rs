@@ -1276,8 +1276,16 @@ impl PlaybackEngine {
         } else {
             t
         };
-        self.playhead_s = t.clamp(0.0, self.score.duration_s);
-        self.finished = self.playhead_s >= self.score.duration_s;
+        // Clamp against the *displayed* score's duration, not the original
+        // score's: in EvaluationReview that's the review score, whose
+        // duration can exceed self.score.duration_s when the take's final
+        // note lands after it (see finalize_evaluation's review_duration).
+        // advance() already uses display_score() for this (R38) — jump_to
+        // must match or "jump to end" can mark `finished` before the
+        // review's actual tail, permanently stalling further playback.
+        let duration_s = self.display_score().duration_s;
+        self.playhead_s = t.clamp(0.0, duration_s);
+        self.finished = self.playhead_s >= duration_s;
         // A stale pad countdown must not survive a jump — it would resume
         // padding logic against whatever segment the jump landed in.
         self.loop_state.pad_left_s = None;

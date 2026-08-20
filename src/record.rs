@@ -141,6 +141,15 @@ pub struct Recorder {
     /// Writer thread handle, taken and joined by [`Recorder::shutdown`] so the
     /// files are always finalized before the process exits (C1).
     writer_join: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
+    /// Orders [`end`](Self::end) against [`push_midi`](Self::push_midi): the
+    /// MIDI callback thread runs continuously and is never paused/joined on
+    /// disarm (unlike the audio capture handle, which the supervisor stops
+    /// before calling `end()`), so without this, `end()`'s flip-then-send race
+    /// against a concurrent `push_midi`'s check-then-send could let the final
+    /// MIDI event's `RecEvent::Midi` land in the channel *after*
+    /// `RecEvent::End`, silently dropping it. Held around each side's whole
+    /// check-then-send so the two operations can never interleave.
+    midi_end_lock: Arc<Mutex<()>>,
 }
 
 impl Recorder {
@@ -193,6 +202,7 @@ impl Recorder {
             queued_bytes,
             overflowed,
             writer_join: Arc::new(Mutex::new(Some(join))),
+            midi_end_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -309,6 +319,10 @@ impl Recorder {
 
     /// End the current session: stop accepting data and finalize the files.
     pub fn end(&self) {
+        // Serialize against `push_midi`'s check-then-send (see
+        // `midi_end_lock`'s doc) so the MIDI callback thread can never send a
+        // trailing `RecEvent::Midi` after this `RecEvent::End`.
+        let _guard = self.midi_end_lock.lock();
         // Stop the hot paths from enqueuing more first, then flush.
         self.recording.store(false, Ordering::Relaxed);
         let _ = self.tx.send(RecEvent::End);
@@ -351,6 +365,10 @@ impl Recorder {
     /// Push a raw MIDI message (called from the MIDI input callback). Velocity
     /// and CC bytes are preserved verbatim; the writer parses them.
     pub fn push_midi(&self, bytes: &[u8]) {
+        // See `midi_end_lock`'s doc: held for the whole check-then-send so a
+        // concurrent `end()` can't slip its `RecEvent::End` in between the
+        // `is_recording()` check and this `send()`.
+        let _guard = self.midi_end_lock.lock();
         if !self.is_recording() {
             return;
         }

@@ -37,6 +37,8 @@
 //! drains once per frame. Dropping the [`Peer`] closes both channels, which
 //! the net thread notices and shuts down on.
 
+use std::collections::HashMap;
+use std::mem::Discriminant;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -348,17 +350,24 @@ async fn publish_invite_code(endpoint: &Endpoint, events: &Sender<NetEvent>) {
     };
     status("Contacting relay…".into());
 
+    // The full ticket (relay + direct addresses) is dialable the instant the
+    // endpoint is bound — it doesn't need relay/discovery confirmation, only
+    // `EndpointTicket::from(endpoint.addr())`. Publish it immediately so the
+    // host always has an invite code to show, instead of waiting on
+    // `confirm_published`/`PUBLISH_SETTLE` below, which can take several
+    // seconds even on the common, healthy fast-online path.
+    let full = EndpointTicket::from(endpoint.addr()).to_string();
+    if events.send(NetEvent::Ticket { short: None, full }).is_err() {
+        return; // UI dropped the session.
+    }
+
     // Not a hard deadline (see `LAN_FALLBACK_DELAY`'s doc) — just when we
-    // stop showing a spinner and publish a *provisional* code so same-network
+    // stop showing a spinner and fall back to same-network-only messaging so
     // play keeps working fully offline. A healthy connection handshakes in
     // well under a second, so this branch is normally never taken.
     let online = tokio::time::timeout(LAN_FALLBACK_DELAY, endpoint.online()).await.is_ok();
     if !online {
-        diag::log(Area::Net, "no relay yet; publishing a provisional full ticket");
-        let full = EndpointTicket::from(endpoint.addr()).to_string();
-        if events.send(NetEvent::Ticket { short: None, full }).is_err() {
-            return; // UI dropped the session.
-        }
+        diag::log(Area::Net, "no relay yet; full ticket only works on this network for now");
         status("No relay yet — the code below only works on this network. Still trying…".into());
         // Unbounded: it pends forever with no WAN, which is fine — see this
         // function's own doc comment for why that's not a leak.
@@ -564,8 +573,12 @@ async fn relay_session(
     // Last datagram-send error surfaced to the UI, so a *persistent* failure is
     // reported once (not every frame) and only when the failure kind changes
     // (R9). Without this the UI keeps showing "Connected" while a packet class —
-    // or all traffic — silently stops flowing.
-    let mut last_send_err: Option<String> = None;
+    // or all traffic — silently stops flowing. Keyed per `Packet` variant: a
+    // success sending one kind (e.g. `Note`) must not clear a still-failing
+    // different kind (e.g. an oversized `Held`/`Live` snapshot hitting
+    // `TooLarge` on every heartbeat) — otherwise the two states flap the
+    // status/log on every send instead of reporting the sustained failure once.
+    let mut last_send_err: HashMap<Discriminant<Packet>, String> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -610,10 +623,13 @@ async fn relay_session(
                 // silently stop that packet type from ever arriving, so surface
                 // it rather than discarding it blindly (F21).
                 Some(p) => {
+                    let disc = std::mem::discriminant(&p);
                     match conn.send_datagram(Bytes::from(p.encode())) {
                         Ok(()) => {
-                            // Recovered: let the UI clear the warning.
-                            if last_send_err.take().is_some() {
+                            // Recovered: let the UI clear the warning, but only
+                            // for THIS packet kind — an unrelated kind may still
+                            // be persistently failing.
+                            if last_send_err.remove(&disc).is_some() && last_send_err.is_empty() {
                                 let _ = events.send(NetEvent::Status(format!(
                                     "Connected to peer {}",
                                     conn.remote_id().fmt_short()
@@ -623,15 +639,15 @@ async fn relay_session(
                         Err(e) => {
                             // Surface it to the log and the UI (release builds
                             // have no stderr), rate-limited to error-kind
-                            // changes so a sustained failure doesn't spam
-                            // either (R9).
+                            // changes per packet kind so a sustained failure
+                            // doesn't spam either (R9).
                             let kind = e.to_string();
-                            if last_send_err.as_deref() != Some(kind.as_str()) {
+                            if last_send_err.get(&disc) != Some(&kind) {
                                 diag::log(Area::Net, format!("datagram send failed: {kind}"));
                                 let _ = events.send(NetEvent::Status(format!(
                                     "Connected, but some data isn't syncing: {kind}"
                                 )));
-                                last_send_err = Some(kind);
+                                last_send_err.insert(disc, kind);
                             }
                         }
                     }

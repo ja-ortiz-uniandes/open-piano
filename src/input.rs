@@ -316,8 +316,9 @@ fn supervise(
                 // Note-Ons into `note_tx` the instant it returns: a note struck
                 // in the gap between the callback going live and a later bump was
                 // consumed under the old epoch and then wiped by the force-release
-                // (R28). A failed attempt over-bumps by one (a harmless spurious
-                // force-release), but succeeding candidates open on the first try.
+                // (R28). A failed attempt undoes its bump below (see the `Err`
+                // arm) so a port that can never be opened doesn't force-release
+                // real notes held by the actually-active backend on every retry.
                 epoch.fetch_add(1, Ordering::Relaxed);
                 // Only MIDI gets the pedal sender: the mic backend is never
                 // wired to it (the pedal feature's structural guarantee).
@@ -333,6 +334,16 @@ fn supervise(
                         break;
                     }
                     Err(e) => {
+                        // Undo the speculative bump: this candidate never got far
+                        // enough to deliver a Note-On, so there's nothing for it to
+                        // race against, and leaving it bumped falsely signals a
+                        // backend switch to the UI — force-releasing every key held
+                        // by the *actually* active backend (e.g. the mic) even
+                        // though nothing about it changed. Without this, an
+                        // unopenable-but-still-enumerable port (held by another
+                        // app) retries every MIDI_RETRY_COOLDOWN and force-releases
+                        // real notes each time.
+                        epoch.fetch_sub(1, Ordering::Relaxed);
                         crate::diag::log(
                             crate::diag::Area::Input,
                             format!("MIDI connect failed for '{want}' ({e}); trying next port"),
