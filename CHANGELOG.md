@@ -4,6 +4,52 @@ All notable changes to open-piano are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-08-20
+
+### Fixed
+
+- **A failed MIDI retry no longer force-releases real notes.** An
+  unopenable-but-still-enumerable MIDI port (held exclusively by another
+  app) retried every 10 s and, on each failed attempt, bumped the same
+  epoch counter used to detect a genuine backend switch — force-releasing
+  every key held by the actually-active backend (e.g. the mic fallback)
+  and sending real note-offs to a connected peer even though nothing about
+  the active backend had changed. A failed attempt now undoes its own
+  bump. (`src/input.rs`)
+- **The host's invite code no longer takes up to ~9.5 s to appear.** The
+  full ticket is now published the instant the endpoint binds, instead of
+  waiting on `confirm_published`'s DNS self-resolve and the settle timer
+  first — the common, fast-online case previously showed no invite code
+  at all for that whole window. (`src/net.rs`)
+- **A sustained send failure on one packet kind no longer flaps the
+  connection status.** `last_send_err` is now tracked per `Packet`
+  variant, so an unrelated packet type (e.g. `Note`) succeeding no longer
+  clears the warning for a different kind (e.g. an oversized `Held`/`Live`
+  snapshot hitting `TooLarge` on every heartbeat). (`src/net.rs`)
+- **The joiner's default-color fallback no longer overrides a manual
+  color pick.** The fallback compared raw RGB values only, so picking the
+  exact same color as the compile-time default was indistinguishable from
+  never having touched the picker at all, and got silently overwritten on
+  the peer's next color heartbeat. A `color_customized` flag now guards
+  it. (`src/main.rs`)
+- **Evaluation Review can no longer stall before its own end.** `jump_to`
+  (and the "jump to end" button) clamped against the original score's
+  duration instead of the displayed review score's — which can run longer
+  when the take's final note lands late-but-in-tolerance — so jumping to
+  "the end" could mark playback finished before the review's real tail and
+  leave it stuck there. (`src/playback.rs`, `src/main.rs`)
+- **The last MIDI event of a recording session could be silently
+  dropped.** `Recorder::end()` and `push_midi()` raced on the never-joined
+  MIDI callback thread: a note struck right as recording stopped could
+  have its `RecEvent::Midi` land in the channel after `RecEvent::End`,
+  losing a ground-truth label. The two are now serialized against each
+  other. (`src/record.rs`)
+- **The crash-chip log viewer could show nothing instead of a fallback.**
+  `read_since` clamped a stale, since-rotated offset to the current log
+  file's length rather than to its start, reading zero bytes exactly when
+  it was supposed to degrade to showing the top of the current file.
+  (`src/diag.rs`)
+
 ## [0.9.0] - 2026-07-26
 
 ### Added
