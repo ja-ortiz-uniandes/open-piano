@@ -66,6 +66,18 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # cpal's Linux backend links libasound (ALSA) via alsa-sys, which
+      # locates it through pkg-config at BUILD time — unlike the X11/Wayland
+      # bindings elsewhere in the dependency tree, which dlopen their system
+      # libraries at runtime and need no dev package here. Confirmed against
+      # a real CI failure: "The system library `alsa` required by crate
+      # `alsa-sys` was not found."
+      - name: Install Linux build dependencies (ALSA headers)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+
       - name: Cache cargo build
         uses: actions/cache@v4
         with:

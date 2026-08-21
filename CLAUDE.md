@@ -167,12 +167,19 @@ monotonic clock), which is how the recorder aligns audio and MIDI.
 ## Build / run / test
 
 ```powershell
-python download_model.py # fetch model.onnx + onnxruntime.dll — REQUIRED first:
-                         # they're include_bytes!-embedded into every build
+python download_model.py # fetch the model + this OS's ONNX Runtime — REQUIRED
+                         # first: they're include_bytes!-embedded into every build
 cargo build              # dev (opt-level 1 for the DSP loops)
 cargo build --release    # release; what the CI release workflow ships
 cargo run --release      # run the app
 ```
+
+Linux only: `cpal`'s ALSA backend links `libasound` via `alsa-sys` at build
+time (pkg-config, not dlopen — unlike the X11/Wayland bindings elsewhere in
+the tree), so `libasound2-dev` (Debian/Ubuntu) or the equivalent `alsa-lib`
+`-devel` package must be installed first, or the build fails with "The system
+library `alsa` required by crate `alsa-sys` was not found." (confirmed against
+a real CI failure; see `.github/workflows/release.yml`'s Linux leg).
 
 `cargo test` runs the one automated test: `net::tests::host_join_exchange_notes`
 hosts and joins over real iroh (loopback + relay) and asserts packets flow both

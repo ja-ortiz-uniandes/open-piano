@@ -670,10 +670,14 @@ mod native_unix {
         push_hex(&mut buf, &mut pos, addr);
         push_str(&mut buf, &mut pos, b"\n");
         unsafe {
+            // A C variadic argument must be at least `c_uint`-sized — `mode_t`
+            // is `u16` on macOS (confirmed against a real CI build failure,
+            // E0617 "can't pass `u16` to variadic function"), so cast to
+            // `c_uint` explicitly rather than `mode_t`.
             let fd = libc::open(
                 path.as_ptr(),
                 libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
-                0o644 as libc::mode_t,
+                0o644 as libc::c_uint,
             );
             if fd >= 0 {
                 libc::write(fd, buf.as_ptr() as *const std::ffi::c_void, pos);
