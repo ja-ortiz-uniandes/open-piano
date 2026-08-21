@@ -1,5 +1,11 @@
 # open-piano
 
+**[⬇ Download the latest version](https://github.com/ja-ortiz-uniandes/open-piano/releases/latest)**
+— grab `open-piano-vX.Y.Z-win-x64.zip`, unzip anywhere, run `open-piano.exe`.
+No installer, no admin rights. Keep this link handy: it's the fallback if an
+in-app update ever fails to install itself (see
+[Distribution & updates](#distribution--updates)).
+
 A real-time, peer-to-peer acoustic-piano **visualizer**. Two people, each at
 their own computer, see a shared 88-key keyboard light up live as either of them
 plays — your notes in your color, your partner's in theirs.
@@ -206,13 +212,30 @@ inside it) plus this README.
 it anywhere (Desktop, a USB stick, wherever), and run `open-piano.exe`. No
 installer, no admin rights, no settings to migrate.
 
-**Updating is automatic and complete.** On launch the app checks the GitHub
-Releases API; if a newer version exists it quietly downloads it and swaps in the
-new `open-piano.exe`, then shows an **"Update ready — Restart now"** banner.
-Click it (or just reopen the app later) to land on the new build. Because the
-exe embeds the model and runtime, an update carries *everything* — there are no
-side-files that can go stale. A failed check (offline, rate-limited) is silent —
-the app just runs the current build.
+**Updating has three fallbacks, in order, so there is always a clear next step:**
+
+1. **In-app, one click.** On launch the app checks the GitHub Releases API; if a
+   newer version exists it shows an **"Update available — Install"** banner.
+   Clicking Install downloads that release, verifies the download actually looks
+   like a real executable, and swaps it in — then shows **"Update ready —
+   Restart now"**. Click it (or just reopen the app later) to land on the new
+   build. Because the exe embeds the model and runtime, an update carries
+   *everything* — there are no side-files that can go stale.
+2. **If the swap itself fails** (most likely antivirus or Smart App Control
+   interfering with the freshly-downloaded exe mid-swap — see the security note
+   below), the app keeps your previous version recoverable: before touching
+   anything live it saves a copy as `open-piano-backup.exe` right next to
+   `open-piano.exe`. If the update fails, that backup is still there — rename it
+   back to `open-piano.exe` to keep running the old version while you sort out
+   the new one. The failure banner also shows a **"Download manually"** link
+   straight to the Releases page.
+3. **If none of that works** (offline, blocked API, or you just want to sidestep
+   the in-app updater entirely): the download link at the top of this README
+   always has the latest release — download the zip and replace `open-piano.exe`
+   by hand, same as a first install.
+
+A failed *check* (offline, rate-limited) is separate and silent — the app just
+runs the current build and tries again next launch.
 
 (First-run detail: the app unpacks its embedded ONNX Runtime to
 `%LOCALAPPDATA%\open-piano\` so Windows can load it; that cache cleans itself

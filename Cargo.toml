@@ -30,6 +30,11 @@ hound = "3"
 # OpenSSL and no extra C/assembly crypto crate to build). We only add the two zip
 # features needed to unpack the Compress-Archive (deflate) output of the workflow.
 self_update = { version = "0.44", features = ["archive-zip", "compression-zip-deflate"] }
+# HTTP header types for the one manual request update.rs makes itself (the
+# GitHub release-asset download needs an explicit `Accept: application/octet-stream`
+# header; see install_version). Already in the dependency graph transitively via
+# self_update's reqwest backend, so this adds no new build cost.
+http = "1"
 # P2P transport (see net.rs). iroh gives us NAT traversal for free: peers are
 # dialed by public key, hole punching is attempted automatically, and n0's
 # public relay servers carry the traffic when punching fails (VPN/CGNAT peers),

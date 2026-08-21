@@ -2595,6 +2595,7 @@ impl PianoApp {
             update::UpdateState::Failed { reason } => {
                 ui.colored_label(egui::Color32::from_rgb(210, 170, 60), "Update check failed")
                     .on_hover_text(reason);
+                ui.hyperlink_to("Download manually", update::RELEASES_URL);
                 true
             }
             update::UpdateState::Checking | update::UpdateState::UpToDate => false,

@@ -191,45 +191,123 @@ fn check_update() -> Result<Option<String>, Box<dyn std::error::Error>> {
     pick_update(current, &releases)
 }
 
-/// Download the chosen release's portable zip and atomically swap the running
-/// exe. Only ever called after the user explicitly clicks Install (R7).
+/// GitHub Releases page — offered as a manual fallback wherever the in-app
+/// updater fails, so a user isn't left guessing which of many possible
+/// download links is the real program.
+pub const RELEASES_URL: &str = "https://github.com/ja-ortiz-uniandes/open-piano/releases";
+
+/// Below this size a "downloaded exe" is almost certainly a truncated download,
+/// an HTML error page saved with a `.exe` name, or an AV-substituted stub — not
+/// the real, model-and-runtime-embedded binary (tens of MB; see bundle.rs).
+const MIN_PLAUSIBLE_EXE_BYTES: u64 = 1_000_000;
+
+/// Download the chosen release's portable zip, verify the extracted exe looks
+/// real, and only then swap the running exe. Only ever called after the user
+/// explicitly clicks Install (R7).
 ///
-/// SECURITY NOTE: `self_update` still verifies nothing about the payload beyond
-/// the HTTPS connection. The user-consent gate removes the *silent, automatic*
-/// blast radius, but a full fix should embed a signing public key here and
-/// verify a signature asset published alongside the zip before the swap. That
-/// requires provisioning a keypair in the release workflow (a CI secret), so it
-/// is left as the follow-up — do not restore silent auto-install.
+/// We used to hand this whole sequence to `self_update`'s all-in-one
+/// `Update::update()`. That gave us no seam to sanity-check the download before
+/// touching anything live, and no recovery copy of our own beyond
+/// `self_replace`'s internal bookkeeping — which turned out to matter: on a real
+/// 0.9.0→0.9.1 update, something (most likely Windows Defender flagging the
+/// freshly-downloaded, unsigned exe — see "Next steps: Code signing" in
+/// CLAUDE.md) deleted the newly-extracted exe out from under `self_replace`
+/// *after* it had already renamed the running exe away, leaving two installs
+/// with no exe at all — recoverable only by hand-hunting hidden
+/// `.__relocated__.exe` files in `%TEMP%`. This version downloads, extracts, and
+/// verifies fully in a scratch temp dir — nothing beside the live exe is touched
+/// until that all succeeds — and always leaves an obviously-named backup next to
+/// the live exe before the one step (`self_replace::self_replace`) we still
+/// can't make atomic ourselves.
+///
+/// SECURITY NOTE: nothing here verifies the payload beyond the HTTPS connection
+/// and the sanity checks above. The user-consent gate removes the *silent,
+/// automatic* blast radius, but a full fix should embed a signing public key
+/// here and verify a signature asset published alongside the zip before the
+/// swap. That requires provisioning a keypair in the release workflow (a CI
+/// secret), so it is left as the follow-up — do not restore silent auto-install.
 fn install_version(target: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let current = self_update::cargo_crate_version!();
-    // Pin the exact tag we chose (releases carry the version sans `v`; the tag is
-    // `vX.Y.Z`). With a target version set, `self_update` downloads and swaps
-    // that release unconditionally — it does *no* internal newer-than gate — so
-    // `pick_update` is solely responsible for only ever returning a strictly
-    // newer release.
+    // Releases carry the version sans `v`; the tag is `vX.Y.Z`.
     let tag = format!("v{target}");
-    self_update::backends::github::Update::configure()
+
+    let releases = self_update::backends::github::ReleaseList::configure()
         .repo_owner(REPO_OWNER)
         .repo_name(REPO_NAME)
-        .bin_name("open-piano.exe")
-        // Pick our single asset by the constant `win-x64` substring.
-        .target(ASSET_TARGET)
-        // Path to the exe *inside* the zip. The release workflow wraps everything
-        // in a single folder named after the tag — `open-piano-v0.2.0-win-x64/`
-        // (`$name` = `open-piano-<github.ref_name>-win-x64`). `self_update`
-        // expands `{{ version }}` to the release version with the leading `v`
-        // stripped (confirmed against its source: `tag.trim_start_matches('v')`),
-        // so `open-piano-v{{ version }}-win-x64/{{ bin }}` reconstructs that path
-        // exactly. `{{ bin }}` → the `bin_name` below.
-        .bin_path_in_archive("open-piano-v{{ version }}-win-x64/{{ bin }}")
-        // No TTY in a windowed app, and the check is meant to be invisible.
-        .show_download_progress(false)
-        .no_confirm(true)
-        .current_version(current)
-        .target_version_tag(&tag)
+        .with_target(ASSET_TARGET)
         .build()?
-        .update()?;
+        .fetch()?;
+    let release = releases
+        .into_iter()
+        .find(|r| r.version == target)
+        .ok_or_else(|| format!("release {tag} disappeared from the release list"))?;
+    // Match the win-x64 *zip* specifically — the release also ships a same-target
+    // `.pdb` (debug symbols) whose name also contains `win-x64` (see
+    // release.yml), and asset order isn't a contract worth relying on.
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.contains(ASSET_TARGET) && a.name.ends_with(".zip"))
+        .cloned()
+        .ok_or_else(|| format!("no {ASSET_TARGET} .zip asset in release {tag}"))?;
 
+    diag::log(Area::Update, format!("downloading {}…", asset.name));
+    let tmp_dir = self_update::TempDir::new()?;
+    let archive_path = tmp_dir.path().join(&asset.name);
+    {
+        let mut archive_file = std::fs::File::create(&archive_path)?;
+        // The `url` field here is GitHub's asset *API* endpoint (not the
+        // redirect-to-CDN browser_download_url), which serves JSON metadata
+        // instead of bytes unless asked for the raw payload explicitly.
+        self_update::Download::from_url(&asset.download_url)
+            .set_header(http::header::ACCEPT, "application/octet-stream".parse()?)
+            .show_progress(false)
+            .download_to(&mut archive_file)?;
+    }
+
+    diag::log(Area::Update, "extracting…");
+    // The release workflow wraps the exe in a folder named after the tag
+    // (`$name = "open-piano-<ref_name>-win-x64"`; release.yml).
+    let bin_path_in_archive = format!("open-piano-{tag}-win-x64/open-piano.exe");
+    self_update::Extract::from_source(&archive_path).extract_file(tmp_dir.path(), &bin_path_in_archive)?;
+    let new_exe = tmp_dir.path().join(&bin_path_in_archive);
+    verify_downloaded_exe(&new_exe)?;
+
+    // Our own, obviously-named recovery copy — independent of `self_replace`'s
+    // internal (hidden, %TEMP%-scattered) relocate-and-schedule-delete
+    // bookkeeping — made *before* the one step below that isn't ours to make
+    // atomic.
+    let current_exe = std::env::current_exe()?;
+    let backup_exe = current_exe.with_file_name("open-piano-backup.exe");
+    std::fs::copy(&current_exe, &backup_exe)?;
+    diag::log(Area::Update, format!("backed up current exe to {}", backup_exe.display()));
+
+    match self_update::self_replace::self_replace(&new_exe) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&backup_exe); // success: no longer needed
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "{e} — your previous version was saved as {} next to the app; rename it back to open-piano.exe to recover",
+            backup_exe.display()
+        )
+        .into()),
+    }
+}
+
+/// Reject anything that isn't plausibly a real Windows exe before it goes
+/// anywhere near `self_replace` (see [`install_version`] for why that matters).
+fn verify_downloaded_exe(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len < MIN_PLAUSIBLE_EXE_BYTES {
+        return Err(format!("downloaded exe is only {len} bytes — refusing to install").into());
+    }
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)?;
+    if &magic != b"MZ" {
+        return Err("downloaded file is not a valid Windows executable (missing MZ header)".into());
+    }
     Ok(())
 }
 

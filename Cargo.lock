@@ -4344,6 +4344,7 @@ dependencies = [
  "eframe",
  "egui",
  "hound",
+ "http",
  "iroh",
  "iroh-tickets",
  "midir",
