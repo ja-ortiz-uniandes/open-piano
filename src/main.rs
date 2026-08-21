@@ -60,6 +60,20 @@ fn suppress_dll_error_dialogs() {
     }
 }
 
+/// True under a Wayland session (the compositor sets this env var for every
+/// Wayland client; unset under X11, Windows, or macOS). `with_decorations`
+/// gates on this: `ViewportCommand::OuterPosition` (the custom title-bar drag
+/// and the west/north resize handles) and `WindowLevel::AlwaysOnTop` are
+/// silent no-ops under Wayland — no protocol lets a client reposition itself
+/// or request always-on-top — so the custom decorationless chrome this app
+/// otherwise uses would ship a window nothing could move or resize. Under
+/// Wayland we fall back to native decorations and let the compositor's own
+/// title bar (via winit, with a client-side-decoration fallback where the
+/// compositor draws none) own move/resize/close/minimize/maximize instead.
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
 fn main() -> eframe::Result<()> {
     // Absolute first statement: rotates/opens the crash log, detects whether
     // the previous run exited uncleanly, and installs the panic hook + native
@@ -96,6 +110,10 @@ fn main() -> eframe::Result<()> {
     } else {
         (DEFAULT_WINDOW_SIZE, NORMAL_MIN_SIZE)
     };
+    // See `wayland_session` — Wayland can't support this app's usual
+    // move-by-drag/resize-by-edge custom chrome, so it gets native decorations
+    // instead; every other platform is unaffected.
+    let native_decorations = wayland_session();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(inner_size)
@@ -107,7 +125,7 @@ fn main() -> eframe::Result<()> {
             // sets the taskbar/alt-tab label. NOTE: Windows 11 snap-layouts (the
             // hover menu over the maximize button) need WM_NCHITTEST hooks that
             // winit/egui don't expose, so they're unavailable with custom chrome.
-            .with_decorations(false)
+            .with_decorations(native_decorations)
             .with_title(concat!(
                 "open-piano v",
                 env!("CARGO_PKG_VERSION"),
@@ -119,7 +137,7 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         "open-piano",
         options,
-        Box::new(move |_cc| Ok(Box::new(PianoApp::new(prefs, last_run)))),
+        Box::new(move |_cc| Ok(Box::new(PianoApp::new(prefs, last_run, native_decorations)))),
     );
     // Belt-and-suspenders: `on_exit` already marks a clean exit, but this
     // covers a return path that skips it (e.g. `run_native` erroring out
@@ -810,6 +828,14 @@ struct PianoApp {
     // `sync_compact_viewport`), so a live pref toggle takes effect immediately.
     on_top_applied: bool,
 
+    // Set once at startup from `wayland_session()`. True only under Wayland,
+    // where the window was created with native decorations instead of this
+    // app's usual custom chrome (see `wayland_session`'s doc comment) —
+    // `title_bar` and `sync_compact_viewport` gate their OS-window-control
+    // code on this so the compositor's own title bar owns move/resize/close/
+    // minimize/maximize instead.
+    native_decorations: bool,
+
     // --- custom-chrome window move/resize (manual, touch-compatible) ---
     // These drive the frameless window ourselves every frame from egui's drag
     // deltas, instead of handing off to Windows' native SC_MOVE/SC_SIZE modal
@@ -858,7 +884,7 @@ struct PianoApp {
 }
 
 impl PianoApp {
-    fn new(prefs: prefs::Prefs, last_run: diag::LastRun) -> Self {
+    fn new(prefs: prefs::Prefs, last_run: diag::LastRun, native_decorations: bool) -> Self {
         // Preferences drive the startup seeds below (and the input backend's
         // initial tunables). Loaded by `main()` — which also sized the OS
         // window from them — and passed in.
@@ -975,6 +1001,7 @@ impl PianoApp {
             normal_size,
             compact_applied: compact_mode,
             on_top_applied: false,
+            native_decorations,
             titlebar_drag: None,
             resize_drag: None,
             touch_mode: false,
@@ -2964,44 +2991,53 @@ impl PianoApp {
             .exact_height(TITLEBAR_H)
             .show(ctx, |ui| {
                 let bar_rect = ui.max_rect();
-                // Drag / double-click the bar. Interact FIRST so the menus and
-                // buttons added afterwards sit on top and win their own clicks;
-                // the leftover bar area drags the window.
-                let drag = ui.interact(
-                    bar_rect,
-                    egui::Id::new("titlebar_drag"),
-                    egui::Sense::click_and_drag(),
-                );
-                if drag.double_clicked() {
-                    let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
-                } else if drag.dragged() && drag.is_pointer_button_down_on() {
-                    // Drive the window ourselves each frame instead of handing
-                    // off to the native SC_MOVE loop (which doesn't sustain a
-                    // touch gesture — the actual cause of broken touch-move).
-                    self.handle_titlebar_drag(ctx, &drag);
-                }
-                // Clear on EVERY frame the gesture isn't live — including the
-                // `double_clicked()` frame, which the old if/else-if/else
-                // chain skipped. A stale grab surviving a double-click meant
-                // the *next* drag pinned to the previous gesture's grab point
-                // and teleported the window by the distance between them —
-                // trivially reachable on touch, where tap-tap-drag is a
-                // natural gesture and egui's double-click tolerance is loose.
-                // `is_pointer_button_down_on()` is the belt to `dragged()`'s
-                // braces.
-                if !drag.dragged() || !drag.is_pointer_button_down_on() {
-                    self.titlebar_drag = None;
-                }
+                // Under native decorations (Wayland — see `wayland_session`)
+                // the compositor's own title bar already owns move/resize/
+                // close/minimize/maximize directly, with no egui round-trip;
+                // our custom drag handling, centered title text (redundant
+                // with the OS one), and window-control buttons all skip.
+                if !self.native_decorations {
+                    // Drag / double-click the bar. Interact FIRST so the menus
+                    // and buttons added afterwards sit on top and win their
+                    // own clicks; the leftover bar area drags the window.
+                    let drag = ui.interact(
+                        bar_rect,
+                        egui::Id::new("titlebar_drag"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if drag.double_clicked() {
+                        let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                    } else if drag.dragged() && drag.is_pointer_button_down_on() {
+                        // Drive the window ourselves each frame instead of
+                        // handing off to the native SC_MOVE loop (which
+                        // doesn't sustain a touch gesture — the actual cause
+                        // of broken touch-move).
+                        self.handle_titlebar_drag(ctx, &drag);
+                    }
+                    // Clear on EVERY frame the gesture isn't live — including
+                    // the `double_clicked()` frame, which the old
+                    // if/else-if/else chain skipped. A stale grab surviving a
+                    // double-click meant the *next* drag pinned to the
+                    // previous gesture's grab point and teleported the window
+                    // by the distance between them — trivially reachable on
+                    // touch, where tap-tap-drag is a natural gesture and
+                    // egui's double-click tolerance is loose.
+                    // `is_pointer_button_down_on()` is the belt to
+                    // `dragged()`'s braces.
+                    if !drag.dragged() || !drag.is_pointer_button_down_on() {
+                        self.titlebar_drag = None;
+                    }
 
-                // Centered title, painted behind the widgets (non-interactive).
-                ui.painter().text(
-                    bar_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    concat!("open-piano v", env!("CARGO_PKG_VERSION")),
-                    egui::FontId::proportional(12.5),
-                    ui.visuals().weak_text_color(),
-                );
+                    // Centered title, painted behind the widgets (non-interactive).
+                    ui.painter().text(
+                        bar_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        concat!("open-piano v", env!("CARGO_PKG_VERSION")),
+                        egui::FontId::proportional(12.5),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
 
                 // Window controls on the right. A child UI spanning the FULL bar
                 // rect, laid out right-to-left, so Close lands at the true right
@@ -3012,17 +3048,21 @@ impl PianoApp {
                         .max_rect(bar_rect)
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                     |ui| {
-                        if window_button(ui, WinBtn::Close) {
-                            self.request_close(ctx);
+                        if !self.native_decorations {
+                            if window_button(ui, WinBtn::Close) {
+                                self.request_close(ctx);
+                            }
+                            let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                            if window_button(ui, WinBtn::Maximize(max)) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                            }
+                            if window_button(ui, WinBtn::Minimize) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
                         }
-                        let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                        if window_button(ui, WinBtn::Maximize(max)) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
-                        }
-                        if window_button(ui, WinBtn::Minimize) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        }
-                        // Compact toggle: flips intent (and persists it) only —
+                        // Compact toggle: a custom app feature with no OS
+                        // equivalent, so it's shown even under native
+                        // decorations. Flips intent (and persists it) only —
                         // `sync_compact_viewport`, called right after
                         // `title_bar()` returns, owns the actual resize.
                         if window_button(ui, WinBtn::Compact(self.compact_mode)) {
@@ -3053,7 +3093,10 @@ impl PianoApp {
                 );
             });
 
-        self.resize_handles(ctx);
+        // Native decorations (Wayland) already provide edge/corner resize.
+        if !self.native_decorations {
+            self.resize_handles(ctx);
+        }
     }
 
     /// Drive the frameless window's move-drag from `drag` (already confirmed
@@ -3369,7 +3412,10 @@ impl PianoApp {
         // Always-on-top is reconciled first and *every* frame (before the size
         // early-return below), so flipping the preference while already compact
         // takes effect without a compact-mode transition to ride on.
-        let want_on_top = self.compact_mode && self.prefs.compact_always_on_top;
+        // `WindowLevel::AlwaysOnTop` is a silent no-op under Wayland (no
+        // protocol lets a client request it), so native-decorations sessions
+        // never treat the intent as satisfied.
+        let want_on_top = !self.native_decorations && self.compact_mode && self.prefs.compact_always_on_top;
         if want_on_top != self.on_top_applied {
             let level = if want_on_top {
                 egui::WindowLevel::AlwaysOnTop
