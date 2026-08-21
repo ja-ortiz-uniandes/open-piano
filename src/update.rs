@@ -2,8 +2,8 @@
 //!
 //! On launch a background thread asks the GitHub Releases API whether a newer
 //! release exists (see [`pick_update`] for the stable-vs-preview policy). If so
-//! it downloads that release's portable zip and atomically swaps the running
-//! `open-piano.exe` in
+//! it downloads that release's portable archive and atomically swaps the
+//! running executable in
 //! place (via `self_update` → `self_replace`: rename the live exe, drop the new
 //! one beside it). The swap takes effect on the next launch, so the UI surfaces
 //! "update ready" with a one-click **Restart now** ([`restart`]) — or the user
@@ -33,11 +33,17 @@ use crate::diag::{self, Area};
 const REPO_OWNER: &str = "ja-ortiz-uniandes";
 const REPO_NAME: &str = "open-piano";
 
-/// Substring that identifies our single Windows release asset
-/// (`open-piano-vX.Y.Z-win-x64.zip`, see the release workflow). We match the
-/// asset on this rather than `self_update`'s default (the build target triple,
-/// e.g. `x86_64-pc-windows-msvc`), which never appears in the asset name.
+/// Substring that identifies our release asset for this OS
+/// (`open-piano-vX.Y.Z-<target>.zip`/`.tar.gz`, see the release workflow). We
+/// match the asset on this rather than `self_update`'s default (the build
+/// target triple, e.g. `x86_64-pc-windows-msvc`), which never appears in the
+/// asset name.
+#[cfg(target_os = "windows")]
 const ASSET_TARGET: &str = "win-x64";
+#[cfg(target_os = "macos")]
+const ASSET_TARGET: &str = "mac-arm64";
+#[cfg(target_os = "linux")]
+const ASSET_TARGET: &str = "linux-x64";
 
 /// Where the (single, one-shot) update attempt currently stands. Polled
 /// read-only by the UI each frame to render a status line.
@@ -266,8 +272,10 @@ fn install_version(target: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     diag::log(Area::Update, "extracting…");
     // The release workflow wraps the exe in a folder named after the tag
-    // (`$name = "open-piano-<ref_name>-win-x64"`; release.yml).
-    let bin_path_in_archive = format!("open-piano-{tag}-win-x64/open-piano.exe");
+    // (`$name = "open-piano-<ref_name>-<ASSET_TARGET>"`; release.yml).
+    // `EXE_SUFFIX` is `.exe` on Windows and empty on macOS/Linux.
+    let exe_name = format!("open-piano{}", std::env::consts::EXE_SUFFIX);
+    let bin_path_in_archive = format!("open-piano-{tag}-{ASSET_TARGET}/{exe_name}");
     self_update::Extract::from_source(&archive_path).extract_file(tmp_dir.path(), &bin_path_in_archive)?;
     let new_exe = tmp_dir.path().join(&bin_path_in_archive);
     verify_downloaded_exe(&new_exe)?;
@@ -277,7 +285,7 @@ fn install_version(target: &str) -> Result<(), Box<dyn std::error::Error>> {
     // bookkeeping — made *before* the one step below that isn't ours to make
     // atomic.
     let current_exe = std::env::current_exe()?;
-    let backup_exe = current_exe.with_file_name("open-piano-backup.exe");
+    let backup_exe = current_exe.with_file_name(format!("open-piano-backup{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(&current_exe, &backup_exe)?;
     diag::log(Area::Update, format!("backed up current exe to {}", backup_exe.display()));
 
@@ -287,15 +295,16 @@ fn install_version(target: &str) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Err(e) => Err(format!(
-            "{e} — your previous version was saved as {} next to the app; rename it back to open-piano.exe to recover",
+            "{e} — your previous version was saved as {} next to the app; rename it back to {exe_name} to recover",
             backup_exe.display()
         )
         .into()),
     }
 }
 
-/// Reject anything that isn't plausibly a real Windows exe before it goes
-/// anywhere near `self_replace` (see [`install_version`] for why that matters).
+/// Reject anything that isn't plausibly a real executable for this OS before
+/// it goes anywhere near `self_replace` (see [`install_version`] for why that
+/// matters).
 fn verify_downloaded_exe(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
@@ -303,10 +312,38 @@ fn verify_downloaded_exe(path: &std::path::Path) -> Result<(), Box<dyn std::erro
     if len < MIN_PLAUSIBLE_EXE_BYTES {
         return Err(format!("downloaded exe is only {len} bytes — refusing to install").into());
     }
-    let mut magic = [0u8; 2];
+    let mut magic = [0u8; 4];
     f.read_exact(&mut magic)?;
-    if &magic != b"MZ" {
+    check_magic(&magic)
+}
+
+/// OS-specific executable-header check. Windows checks the 2-byte `MZ` (DOS/PE)
+/// header; macOS accepts a thin or fat (universal) Mach-O header, checked in
+/// both byte orders since the on-disk endianness convention differs between
+/// the two Mach-O magic families; Linux checks the 4-byte ELF header.
+#[cfg(target_os = "windows")]
+fn check_magic(magic: &[u8; 4]) -> Result<(), Box<dyn std::error::Error>> {
+    if &magic[..2] != b"MZ" {
         return Err("downloaded file is not a valid Windows executable (missing MZ header)".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn check_magic(magic: &[u8; 4]) -> Result<(), Box<dyn std::error::Error>> {
+    const MACHO_MAGICS: [u32; 3] = [0xFEEDFACE, 0xFEEDFACF, 0xCAFEBABE];
+    let be = u32::from_be_bytes(*magic);
+    let le = u32::from_le_bytes(*magic);
+    if !MACHO_MAGICS.contains(&be) && !MACHO_MAGICS.contains(&le) {
+        return Err("downloaded file is not a valid Mach-O executable (missing Mach-O/fat header)".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_magic(magic: &[u8; 4]) -> Result<(), Box<dyn std::error::Error>> {
+    if magic != b"\x7fELF" {
+        return Err("downloaded file is not a valid ELF executable (missing ELF header)".into());
     }
     Ok(())
 }
