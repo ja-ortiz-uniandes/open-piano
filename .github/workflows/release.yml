@@ -1,30 +1,65 @@
 name: release
 
-# Build a portable Windows package and publish it as a GitHub Release whenever a
-# version tag is pushed. To cut a release:
+# Build portable Windows/macOS/Linux packages and publish them as a single
+# GitHub Release whenever a version tag is pushed. To cut a release:
 #
 #     git tag v0.1.0
 #     git push origin v0.1.0
 #
-# The release page then has `open-piano-v0.1.0-win-x64.zip` — a single
-# self-contained exe (the ONNX model and ONNX Runtime are embedded at build
-# time; see src/bundle.rs) plus the README. Your professor downloads it, unzips
-# it anywhere, and runs `open-piano.exe`. No installer, no admin rights.
-# Updating is just replacing the exe with a newer release's (or letting the
-# in-app auto-updater do exactly that).
+# The release page then has:
+#   - open-piano-v0.1.0-win-x64.zip     (open-piano.exe, unzip anywhere and run)
+#   - open-piano-v0.1.0-mac-arm64.zip   (OpenPiano.app, unzip anywhere and run)
+#   - open-piano-v0.1.0-linux-x64.tar.gz (open-piano binary + .desktop + icon)
+# — each self-contained (the ONNX model and matching ONNX Runtime are embedded
+# at build time; see src/bundle.rs). No installer, no admin rights on any of
+# the three. Updating is just replacing the package with a newer release's (or
+# letting the in-app auto-updater do exactly that).
+#
+# macOS is Apple Silicon (arm64) only for v1 — no Intel/universal2 build.
+# Neither the macOS .app nor the Windows/Linux binaries are code-signed (see
+# "Next steps: Code signing" in CLAUDE.md); expect Gatekeeper/SmartScreen/
+# Smart App Control friction on first launch, documented in the README.
 
 on:
   push:
     tags:
       - "v*"
+  # Lets a maintainer dry-run the full matrix (build + package, no release)
+  # against any branch before ever pushing a tag — see CLAUDE.md's
+  # verification plan for the macOS/Linux port.
+  workflow_dispatch:
 
-# Needed for the job to create a Release with the GitHub-provided token.
+# Needed for the publish job to create a Release with the GitHub-provided token.
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    runs-on: windows-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset_target: win-x64
+            # See .cargo/config.toml: the checked-in `target-cpu=native`
+            # would bake the CI runner's own CPU features (e.g. AVX-512 on
+            # Azure Ice Lake) into the shipped binary, which then dies with
+            # STATUS_ILLEGAL_INSTRUCTION on any consumer CPU without them.
+            # x86-64-v2 (SSE4.2-era baseline, ~2009+) runs everywhere.
+            rustflags: "-C target-cpu=x86-64-v2"
+          - os: macos-latest
+            asset_target: mac-arm64
+            # macos-latest is an Apple Silicon (arm64) runner. v1 targets
+            # Apple Silicon only, and every M-series chip shares one ISA
+            # baseline, but "native" still risks over-tuning to the specific
+            # runner's model — clear it so rustc's own aarch64-apple-darwin
+            # default (already M1-safe) is used instead.
+            rustflags: ""
+          - os: ubuntu-latest
+            asset_target: linux-x64
+            # Same STATUS_ILLEGAL_INSTRUCTION risk as Windows, same fix.
+            rustflags: "-C target-cpu=x86-64-v2"
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -45,24 +80,20 @@ jobs:
         with:
           python-version: "3.x"
 
-      # Must run before the build: both files are embedded into the exe via
-      # include_bytes! (src/bundle.rs), so they're compile-time inputs now.
-      - name: Fetch model.onnx + onnxruntime.dll
+      # Must run before the build: the model plus this OS's ONNX Runtime
+      # variant are embedded into the exe via include_bytes! (src/bundle.rs),
+      # so they're compile-time inputs now. Unchanged across all three legs —
+      # download_model.py branches on platform.system() itself.
+      - name: Fetch model.onnx + ONNX Runtime
         run: python download_model.py
 
       - name: Build (release)
-        # The checked-in .cargo/config.toml sets `-C target-cpu=native` for local
-        # dev builds. On a CI runner that bakes the *runner's* CPU features (e.g.
-        # AVX-512 on Azure Ice Lake) into the shipped exe, which then dies
-        # instantly with STATUS_ILLEGAL_INSTRUCTION (0xC000001D) — no window, no
-        # error — on any consumer CPU without them. The RUSTFLAGS env var
-        # overrides the config file; x86-64-v2 (SSE4.2-era baseline, ~2009+)
-        # keeps the DSP loops reasonably fast while running everywhere.
         env:
-          RUSTFLAGS: -C target-cpu=x86-64-v2
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release
 
-      - name: Stage portable package
+      - name: Stage portable package (Windows)
+        if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           $name = "open-piano-${{ github.ref_name }}-win-x64"
@@ -82,9 +113,115 @@ jobs:
       # (underscore) even though the binary itself is `open-piano.exe`
       # (hyphen, matching [package].name) — confirmed against a local
       # `cargo build --release`, not guessed.
-      - name: Stage debug symbols (PDB)
+      #
+      # macOS/Linux equivalents (.dSYM / split debuginfo) are deferred to a
+      # follow-up rather than blocking this port on crash-symbolization
+      # tooling for two new platforms simultaneously — see TODO.md.
+      - name: Stage debug symbols (PDB, Windows only)
+        if: matrix.os == 'windows-latest'
         shell: pwsh
         run: Copy-Item target/release/open_piano.pdb "open-piano-${{ github.ref_name }}-win-x64.pdb"
+
+      # macOS ships a minimal, unsigned .app bundle (no code signing — same
+      # as Windows/Linux; see "Next steps: Code signing" in CLAUDE.md) so
+      # Finder/Launchpad treat it as a real application. `sips`/`iconutil` are
+      # both macOS built-ins — no new dependency to generate icon.icns from
+      # the existing 256x256 assets/icon.png (upscaled for the larger sizes;
+      # cosmetic-only blur, acceptable for an unsigned v1 build).
+      - name: Stage portable package (macOS .app)
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="open-piano-${{ github.ref_name }}-mac-arm64"
+          app="$name/OpenPiano.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/open-piano "$app/Contents/MacOS/open-piano"
+          chmod +x "$app/Contents/MacOS/open-piano"
+
+          iconset="icon.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" assets/icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+            double=$((size * 2))
+            sips -z "$double" "$double" assets/icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$iconset" -o "$app/Contents/Resources/icon.icns"
+          rm -rf "$iconset"
+
+          version="${GITHUB_REF_NAME#v}"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          <key>CFBundleName</key><string>open-piano</string>
+          <key>CFBundleDisplayName</key><string>open-piano</string>
+          <key>CFBundleIdentifier</key><string>com.ja-ortiz-uniandes.open-piano</string>
+          <key>CFBundleVersion</key><string>$version</string>
+          <key>CFBundleShortVersionString</key><string>$version</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleExecutable</key><string>open-piano</string>
+          <key>CFBundleIconFile</key><string>icon.icns</string>
+          <key>LSMinimumSystemVersion</key><string>11.0</string>
+          <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          cp README.md "$name/"
+          # ditto (not zip) preserves the .app's resource forks/metadata —
+          # Apple's own recommended way to zip a bundle for distribution.
+          ditto -c -k --sequesterRsrc --keepParent "$name" "$name.zip"
+
+      # Linux gets no bundle convention — a flat tar.gz (binary + a .desktop
+      # entry + the app icon), matching the existing Windows/macOS "unzip
+      # anywhere, run it" portable philosophy. Wrapped in the same
+      # open-piano-<tag>-<target>/ folder as the other two legs so update.rs's
+      # extraction path stays one shared format across all three OSes.
+      - name: Stage portable package (Linux tar.gz)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="open-piano-${{ github.ref_name }}-linux-x64"
+          mkdir -p "$name"
+          cp target/release/open-piano "$name/"
+          chmod +x "$name/open-piano"
+          cp README.md "$name/"
+          cp assets/open-piano.desktop "$name/"
+          cp assets/icon.png "$name/"
+          tar czf "$name.tar.gz" "$name"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.os }}
+          # Each leg only ever produces a subset of these patterns (Windows:
+          # .zip + .pdb; macOS/Linux: one archive each) — `if-no-files-found:
+          # ignore` is intentional, not a mistake.
+          path: |
+            open-piano-${{ github.ref_name }}-*.zip
+            open-piano-${{ github.ref_name }}-*.tar.gz
+            open-piano-${{ github.ref_name }}-*.pdb
+          if-no-files-found: ignore
+
+  # A separate job (not another matrix leg) so `gh release create` runs
+  # exactly once per tag — three matrix legs each calling it for the same tag
+  # would collide (the second/third call errors: release already exists).
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: dist
+          merge-multiple: true
 
       # 0.x.x tags are still pre-1.0 previews: publish them as GitHub
       # pre-releases (never "Latest") and mark the title accordingly. Once we tag
@@ -144,10 +281,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $args = @(
-            "${{ github.ref_name }}",
-            "open-piano-${{ github.ref_name }}-win-x64.zip",
-            "open-piano-${{ github.ref_name }}-win-x64.pdb",
+          $assets = Get-ChildItem dist -File | ForEach-Object { $_.FullName }
+          $args = @("${{ github.ref_name }}") + $assets + @(
             "--title", "${{ steps.flags.outputs.title }}",
             "--notes-file", "notes.md"
           )

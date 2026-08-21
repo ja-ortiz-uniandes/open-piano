@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=open-piano
+Comment=Real-time, peer-to-peer acoustic piano visualizer
+Exec=open-piano
+Icon=icon
+Terminal=false
+Categories=AudioVideo;Audio;Music;

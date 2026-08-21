@@ -25,11 +25,21 @@ ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "l
 hound = "3"
 # In-app auto-update against GitHub Releases (see update.rs). Checks the Releases
 # API on launch and, if a newer `vX.Y.Z` exists, downloads the matching portable
-# zip and self-replaces the running exe. We keep self_update's default features:
-# that gives reqwest with native TLS (schannel — Windows' built-in TLS, so no
-# OpenSSL and no extra C/assembly crypto crate to build). We only add the two zip
-# features needed to unpack the Compress-Archive (deflate) output of the workflow.
-self_update = { version = "0.44", features = ["archive-zip", "compression-zip-deflate"] }
+# archive and self-replaces the running exe. `rustls` (not self_update's default
+# `default-tls`/native-tls) so Linux users/CI need no system OpenSSL — keeps the
+# "no admin rights, no system deps" portability story consistent there too.
+# archive-zip/compression-zip-deflate unpack the Windows/macOS Compress-Archive
+# (deflate) output; compression-flate2 (which pulls in archive-tar) unpacks the
+# Linux release's flat .tar.gz (see release.yml) — both are compiled into every
+# build since Cargo features aren't per-target, but `self_update::Extract`
+# dispatches by the downloaded file's own extension, so only one path executes.
+self_update = { version = "0.44", default-features = false, features = [
+    "reqwest",
+    "rustls",
+    "archive-zip",
+    "compression-zip-deflate",
+    "compression-flate2",
+] }
 # HTTP header types for the one manual request update.rs makes itself (the
 # GitHub release-asset download needs an explicit `Accept: application/octet-stream`
 # header; see install_version). Already in the dependency graph transitively via

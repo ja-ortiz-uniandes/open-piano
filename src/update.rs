@@ -45,6 +45,16 @@ const ASSET_TARGET: &str = "mac-arm64";
 #[cfg(target_os = "linux")]
 const ASSET_TARGET: &str = "linux-x64";
 
+/// Archive format for this OS's release asset (see release.yml): Windows and
+/// macOS ship a `.zip` (macOS's wraps a `.app` bundle), Linux ships a flat
+/// `.tar.gz`. `self_update::Extract` picks its unpacker from this same
+/// filename suffix, so this one constant drives both the asset search below
+/// and extraction.
+#[cfg(target_os = "linux")]
+const ASSET_EXT: &str = ".tar.gz";
+#[cfg(not(target_os = "linux"))]
+const ASSET_EXT: &str = ".zip";
+
 /// Where the (single, one-shot) update attempt currently stands. Polled
 /// read-only by the UI each frame to render a status line.
 #[derive(Clone, Debug, Default)]
@@ -246,15 +256,16 @@ fn install_version(target: &str) -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .find(|r| r.version == target)
         .ok_or_else(|| format!("release {tag} disappeared from the release list"))?;
-    // Match the win-x64 *zip* specifically — the release also ships a same-target
-    // `.pdb` (debug symbols) whose name also contains `win-x64` (see
-    // release.yml), and asset order isn't a contract worth relying on.
+    // Match this OS's archive specifically — the Windows release also ships a
+    // same-target `.pdb` (debug symbols) whose name also contains the target
+    // substring (see release.yml), and asset order isn't a contract worth
+    // relying on.
     let asset = release
         .assets
         .iter()
-        .find(|a| a.name.contains(ASSET_TARGET) && a.name.ends_with(".zip"))
+        .find(|a| a.name.contains(ASSET_TARGET) && a.name.ends_with(ASSET_EXT))
         .cloned()
-        .ok_or_else(|| format!("no {ASSET_TARGET} .zip asset in release {tag}"))?;
+        .ok_or_else(|| format!("no {ASSET_TARGET} {ASSET_EXT} asset in release {tag}"))?;
 
     diag::log(Area::Update, format!("downloading {}…", asset.name));
     let tmp_dir = self_update::TempDir::new()?;
@@ -271,10 +282,17 @@ fn install_version(target: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     diag::log(Area::Update, "extracting…");
-    // The release workflow wraps the exe in a folder named after the tag
+    // The release workflow wraps everything in a folder named after the tag
     // (`$name = "open-piano-<ref_name>-<ASSET_TARGET>"`; release.yml).
-    // `EXE_SUFFIX` is `.exe` on Windows and empty on macOS/Linux.
+    // `EXE_SUFFIX` is `.exe` on Windows and empty on macOS/Linux. On macOS that
+    // folder holds a full `.app` bundle rather than a flat binary — the
+    // running exe there is `OpenPiano.app/Contents/MacOS/open-piano`, and
+    // `self_replace` only needs to swap that one file in place; the
+    // surrounding bundle (Info.plist, icon) never changes between versions.
     let exe_name = format!("open-piano{}", std::env::consts::EXE_SUFFIX);
+    #[cfg(target_os = "macos")]
+    let bin_path_in_archive = format!("open-piano-{tag}-{ASSET_TARGET}/OpenPiano.app/Contents/MacOS/{exe_name}");
+    #[cfg(not(target_os = "macos"))]
     let bin_path_in_archive = format!("open-piano-{tag}-{ASSET_TARGET}/{exe_name}");
     self_update::Extract::from_source(&archive_path).extract_file(tmp_dir.path(), &bin_path_in_archive)?;
     let new_exe = tmp_dir.path().join(&bin_path_in_archive);
