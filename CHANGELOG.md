@@ -4,6 +4,52 @@ All notable changes to open-piano are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-08-21
+
+### Added
+
+- **macOS (Apple Silicon) and Linux (x86_64) builds**, through the same
+  release pipeline Windows already used. `app_dir()` now branches per OS
+  (`~/Library/Application Support/open-piano` on macOS, `$XDG_DATA_HOME` or
+  `~/.local/share/open-piano` on Linux), one matching ONNX Runtime variant
+  (`.dylib`/`.so`) is embedded per build, and `download_model.py` fetches
+  the right Microsoft ONNX Runtime archive for whichever OS it's run on.
+  (`src/bundle.rs`, `download_model.py`, `MODEL.md`)
+- **Native crash-handler parity on macOS/Linux.** A new `sigaction`-based
+  handler for SIGSEGV/SIGBUS/SIGILL/SIGABRT/SIGFPE mirrors Windows'
+  `SetUnhandledExceptionFilter` handler — async-signal-safe, chains to any
+  previously-installed handler (so Rust's own stack-overflow guard-page
+  handler keeps working) instead of replacing it outright. (`src/diag.rs`)
+- **A Wayland fallback for the window chrome.** This app's usual
+  decorationless custom chrome depends on `ViewportCommand::OuterPosition`
+  and `WindowLevel::AlwaysOnTop`, both silent no-ops under Wayland — a
+  Wayland session now gets native decorations instead, with the
+  compositor's own title bar owning move/resize/close/minimize/maximize.
+  X11, Windows, and macOS are unaffected. (`src/main.rs`)
+- **A 3-way release CI matrix** builds and packages all three platforms on
+  every tag: `open-piano-vX.Y.Z-win-x64.zip` (unchanged), a minimal
+  unsigned `OpenPiano.app` bundle zipped as `-mac-arm64.zip`, and a flat
+  `-linux-x64.tar.gz` (binary + a new `open-piano.desktop` + the app icon).
+  A `workflow_dispatch` trigger lets the whole matrix be dry-run without
+  cutting a release. (`.github/workflows/release.yml`, `assets/open-piano.desktop`)
+
+### Changed
+
+- **Self-update now downloads, extracts, and verifies fully in a scratch
+  temp dir before touching the live exe**, and always leaves an
+  obviously-named `open-piano-backup.exe` beside it first. The previous
+  all-in-one `self_update::Update::update()` gave no seam to sanity-check a
+  download and no recovery copy of its own — on a real 0.9.0→0.9.1 update,
+  something (most likely Defender flagging the freshly-downloaded,
+  unsigned exe) deleted the newly-extracted exe out from under
+  `self_replace` after it had already renamed the running exe away,
+  leaving no exe at all. A failed update now also links straight to the
+  Releases page as a manual fallback. (`src/update.rs`, `README.md`)
+- **Self-update's TLS backend switched from native-tls to rustls**, so
+  Linux users and CI need no system OpenSSL to install updates — keeping
+  the "no admin rights, no system deps" story consistent across all three
+  platforms. (`Cargo.toml`)
+
 ## [0.9.1] - 2026-08-20
 
 ### Fixed
