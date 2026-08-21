@@ -5,12 +5,15 @@
 //!
 //! * `model.onnx` — embedded here and handed to ort straight from memory
 //!   (`commit_from_memory` in `inference.rs`). Never touches disk.
-//! * `onnxruntime.dll` — also embedded, but a DLL can only be loaded from a
-//!   *file*, so [`prepare_ort_dylib`] extracts it to a per-user cache dir on
-//!   startup and points `ORT_DYLIB_PATH` at it. The extracted file is named
-//!   by a content hash: a new app version carrying a new runtime writes a new
-//!   file (never overwriting one an older running instance has mapped), and
-//!   an unchanged runtime is reused across versions without rewriting.
+//! * the ONNX Runtime shared library — also embedded, but a shared library can
+//!   only be loaded from a *file*, so [`prepare_ort_dylib`] extracts it to a
+//!   per-user cache dir on startup and points `ORT_DYLIB_PATH` at it. Exactly
+//!   one variant is compiled in per build, picked by `cfg(target_os)`:
+//!   `onnxruntime.dll` (Windows), `libonnxruntime.dylib` (macOS),
+//!   `libonnxruntime.so` (Linux). The extracted file is named by a content
+//!   hash: a new app version carrying a new runtime writes a new file (never
+//!   overwriting one an older running instance has mapped), and an unchanged
+//!   runtime is reused across versions without rewriting.
 //!
 //! This is also what makes the auto-updater complete: it swaps only the exe
 //! (`update.rs`), and since the exe now *contains* the model and runtime,
@@ -34,19 +37,41 @@ const RUNTIME_REAP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Basic Pitch transcription model, loaded by the inference thread.
 pub const MODEL: &[u8] = include_bytes!("../model.onnx");
 
-/// ONNX Runtime shared library (Windows x64).
-const ONNXRUNTIME_DLL: &[u8] = include_bytes!("../onnxruntime.dll");
+/// ONNX Runtime shared library, one variant per target OS (see
+/// `download_model.py` / `MODEL.md` for where each comes from) — plus the file
+/// extension the extracted cache copy should carry.
+#[cfg(target_os = "windows")]
+const RUNTIME_LIB: &[u8] = include_bytes!("../onnxruntime.dll");
+#[cfg(target_os = "windows")]
+const RUNTIME_EXT: &str = "dll";
+
+#[cfg(target_os = "macos")]
+const RUNTIME_LIB: &[u8] = include_bytes!("../libonnxruntime.dylib");
+#[cfg(target_os = "macos")]
+const RUNTIME_EXT: &str = "dylib";
+
+#[cfg(target_os = "linux")]
+const RUNTIME_LIB: &[u8] = include_bytes!("../libonnxruntime.so");
+#[cfg(target_os = "linux")]
+const RUNTIME_EXT: &str = "so";
 
 /// Window/taskbar icon (the `.exe` file icon is embedded separately via
 /// `build.rs` + `assets/icon.ico`). Unlike the model/runtime this is small
 /// and committed to the repo — no download step involved.
 pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
-/// `%LOCALAPPDATA%\open-piano` (or the system temp dir if `LOCALAPPDATA` is
-/// unset) — the per-user directory this app writes everything into: the
-/// extracted ONNX Runtime (below), `preferences.json` (`prefs.rs`), and the
-/// crash log + session markers (`diag.rs`). Pure env read + path join, no I/O
-/// — safe to call as the very first thing in `main`.
+/// The per-user directory this app writes everything into: the extracted ONNX
+/// Runtime (below), `preferences.json` (`prefs.rs`), and the crash log +
+/// session markers (`diag.rs`). Pure env read + path join, no I/O — safe to
+/// call as the very first thing in `main`. Falls back to the system temp dir
+/// if the platform-conventional env var is unset. Every other module reaches
+/// storage through this one function, so it's the single choke point for
+/// per-OS path convention:
+///
+/// * Windows — `%LOCALAPPDATA%\open-piano`
+/// * macOS — `~/Library/Application Support/open-piano`
+/// * Linux — `$XDG_DATA_HOME/open-piano`, or `~/.local/share/open-piano`
+#[cfg(target_os = "windows")]
 pub fn app_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -54,24 +79,41 @@ pub fn app_dir() -> PathBuf {
     base.join("open-piano")
 }
 
+#[cfg(target_os = "macos")]
+pub fn app_dir() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("Library").join("Application Support").join("open-piano")
+}
+
+#[cfg(target_os = "linux")]
+pub fn app_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("open-piano")
+}
+
 /// Make the embedded ONNX Runtime loadable and set `ORT_DYLIB_PATH` to it.
 ///
 /// Called once from `main()` **before** the inference thread starts. This is
-/// plain file I/O — it never loads the DLL, so it's safe on the main thread
-/// (loading is deferred to the inference thread; see the loader-lock note in
-/// `main.rs`).
+/// plain file I/O — it never loads the shared library, so it's safe on the
+/// main thread (loading is deferred to the inference thread; see the
+/// loader-lock note in `main.rs`).
 ///
 /// A pre-set `ORT_DYLIB_PATH` wins, so a developer can still test against a
 /// different runtime without rebuilding. Extraction failures only disable the
 /// microphone path: we leave the env var unset and the inference thread
-/// reports the load error in the status bar, same as a missing DLL used to.
+/// reports the load error in the status bar, same as a missing runtime used to.
 pub fn prepare_ort_dylib() {
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
         return;
     }
-    match extract_dll() {
+    match extract_runtime() {
         Ok(path) => std::env::set_var("ORT_DYLIB_PATH", &path),
-        Err(e) => crate::diag::log(crate::diag::Area::Bundle, format!("could not extract onnxruntime.dll: {e}")),
+        Err(e) => crate::diag::log(crate::diag::Area::Bundle, format!("could not extract ONNX Runtime: {e}")),
     }
 }
 
@@ -92,14 +134,15 @@ pub fn touch_runtime() {
     }
 }
 
-/// Write the embedded DLL to `<cache>/open-piano/onnxruntime-<hash>.dll` if
-/// it isn't there yet, and return its path.
-fn extract_dll() -> std::io::Result<PathBuf> {
+/// Write the embedded runtime to `<cache>/open-piano/onnxruntime-<hash>.<ext>`
+/// (extension per OS — see [`RUNTIME_EXT`]) if it isn't there yet, and return
+/// its path.
+fn extract_runtime() -> std::io::Result<PathBuf> {
     let dir = app_dir();
     fs::create_dir_all(&dir)?;
 
-    let expected_hash = fnv1a(ONNXRUNTIME_DLL);
-    let name = format!("onnxruntime-{expected_hash:016x}.dll");
+    let expected_hash = fnv1a(RUNTIME_LIB);
+    let name = format!("onnxruntime-{expected_hash:016x}.{RUNTIME_EXT}");
     let path = dir.join(&name);
     // Reuse the cached copy only if its *contents* match, not just its size. A
     // power loss can leave the rename (metadata) committed while the data blocks
@@ -107,7 +150,7 @@ fn extract_dll() -> std::io::Result<PathBuf> {
     // otherwise be trusted forever by a size-only check — failing the ORT load
     // on every launch with no self-healing (R34). Hashing ~10–20 MB is a few ms,
     // paid once at startup; on mismatch we fall through and re-extract.
-    let cached_ok = fs::metadata(&path).is_ok_and(|m| m.len() == ONNXRUNTIME_DLL.len() as u64)
+    let cached_ok = fs::metadata(&path).is_ok_and(|m| m.len() == RUNTIME_LIB.len() as u64)
         && fs::read(&path).is_ok_and(|b| fnv1a(&b) == expected_hash);
     if cached_ok {
         // Refresh the mtime so the 24 h reaper (below, and in any concurrent
@@ -129,9 +172,9 @@ fn extract_dll() -> std::io::Result<PathBuf> {
     let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
     {
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(ONNXRUNTIME_DLL)?;
+        f.write_all(RUNTIME_LIB)?;
         // Flush data to disk before the rename so a crash can't leave a
-        // renamed-but-truncated DLL (see the size check above).
+        // renamed-but-truncated runtime (see the size check above).
         f.sync_all()?;
     }
     if fs::rename(&tmp, &path).is_err() {

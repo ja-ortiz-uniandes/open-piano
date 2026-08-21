@@ -3,17 +3,23 @@
 `open-piano` does **machine-learning** note transcription with Spotify's
 **Basic Pitch** model, run via ONNX Runtime. Both are **embedded into the
 executable at build time** (`src/bundle.rs`, via `include_bytes!`), so you must
-place **two** files in the project root before **building**:
+place the model plus the ONNX Runtime library **for the OS you're building on**
+in the project root before **building**:
 
-| File              | What it is                                       |
-|-------------------|--------------------------------------------------|
-| `model.onnx`      | Basic Pitch polyphonic piano transcription model |
-| `onnxruntime.dll` | ONNX Runtime shared library (Windows x64)        |
+| # | File                    | What it is                                        |
+|---|-------------------------|----------------------------------------------------|
+| 1 | `model.onnx`            | Basic Pitch polyphonic piano transcription model  |
+| 2 | `onnxruntime.dll`       | ONNX Runtime shared library (Windows x64)         |
+| 3 | `libonnxruntime.dylib`  | ONNX Runtime shared library (macOS arm64)         |
+| 4 | `libonnxruntime.so`     | ONNX Runtime shared library (Linux x64)           |
 
-Every `cargo build` needs them (the build fails with a clear `include_bytes!`
-error if they're missing). End users never see these files — the shipped exe is
-self-contained; at startup it unpacks the runtime to `%LOCALAPPDATA%\open-piano\`
-(a DLL must be a real file for Windows to load it) and loads the model straight
+Only row 1 plus **one** of rows 2-4 (matching your OS) is needed for any given
+build — `#[cfg(target_os)]` in `src/bundle.rs` embeds exactly one runtime
+variant per compile. Every `cargo build` needs them (the build fails with a
+clear `include_bytes!` error if they're missing). End users never see these
+files — the shipped exe is self-contained; at startup it unpacks the runtime to
+the per-OS app data directory (a shared library must be a real file for the OS
+loader to load it — see `bundle.rs::app_dir`) and loads the model straight
 from memory.
 
 ---
