@@ -1,7 +1,8 @@
 //! Crash diagnostics: a write-through breadcrumb log, a Rust panic hook, a
-//! native (SEH) crash handler for the exceptions a panic hook can't see, and
-//! unclean-exit detection so the next launch can tell the user something went
-//! wrong last time.
+//! native crash handler (Windows: SEH via `SetUnhandledExceptionFilter`;
+//! macOS/Linux: POSIX `sigaction` on the fatal signals) for the crashes a
+//! panic hook can't see, and unclean-exit detection so the next launch can
+//! tell the user something went wrong last time.
 //!
 //! Release builds are `windows_subsystem = "windows"` (no console) with no
 //! crash dialogs and no logging of any kind — a panic or an access violation
@@ -103,6 +104,10 @@ static LOG: OnceLock<Mutex<LogState>> = OnceLock::new();
 /// handler never allocates (it may run on a corrupt heap).
 #[cfg(windows)]
 static LOG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
+/// Null-terminated log path for `libc::open`, precomputed once for the same
+/// reason as `LOG_PATH_W` — a signal handler must not allocate.
+#[cfg(unix)]
+static LOG_PATH_C: OnceLock<std::ffi::CString> = OnceLock::new();
 
 /// Must be the first statement in `main()`. Rotates the log, scans for a
 /// stale marker left by a previous unclean exit, writes this session's own
@@ -150,6 +155,13 @@ pub fn begin_session() -> LastRun {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         let _ = LOG_PATH_W.set(wide);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            let _ = LOG_PATH_C.set(c);
+        }
+    }
 
     let _ = LOG.set(Mutex::new(LogState {
         file,
@@ -158,7 +170,6 @@ pub fn begin_session() -> LastRun {
     }));
 
     install_panic_hook();
-    #[cfg(windows)]
     install_native_handler();
 
     unclean
@@ -257,12 +268,31 @@ pub fn read_since(offset: u64, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Open Explorer with the log file pre-selected. `explorer.exe` returns exit
-/// code 1 on success, so the spawn result (not its status) is all we check.
+/// Open the OS file browser with the log file pre-selected, where the OS
+/// supports that. `explorer.exe` returns exit code 1 on success, so the spawn
+/// result (not its status) is all we check.
+#[cfg(target_os = "windows")]
 pub fn reveal_log_in_explorer() {
     let _ = std::process::Command::new("explorer")
         .arg(format!("/select,{}", log_path().display()))
         .spawn();
+}
+
+/// `open -R` reveals the file selected in Finder — macOS's equivalent of
+/// Explorer's `/select,`.
+#[cfg(target_os = "macos")]
+pub fn reveal_log_in_explorer() {
+    let _ = std::process::Command::new("open").arg("-R").arg(log_path()).spawn();
+}
+
+/// No desktop-environment-agnostic "select this file" equivalent exists on
+/// Linux, so this is best-effort: open the containing folder instead of the
+/// file itself.
+#[cfg(target_os = "linux")]
+pub fn reveal_log_in_explorer() {
+    if let Some(dir) = log_path().parent() {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 
 fn unix_now() -> u64 {
@@ -407,7 +437,45 @@ fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
     let _ = state.file.sync_all();
 }
 
-// ---- Native (non-Rust) crash handler: Windows only ----
+// ---- Shared hand-rolled formatting for the native crash handlers below ----
+//
+// Both native handlers run on the faulting thread, possibly over a corrupt
+// heap or inside a signal handler, so neither may allocate, lock, or call
+// `format!`. These two helpers write ASCII/hex into a fixed stack buffer.
+
+/// Append `s` (ASCII) into `buf` at `*pos`, truncating silently if it wouldn't
+/// fit — never panics, never allocates.
+fn push_str(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
+    for &b in s {
+        if *pos >= buf.len() {
+            return;
+        }
+        buf[*pos] = b;
+        *pos += 1;
+    }
+}
+
+/// Append `0x` + hex digits of `val` into `buf` at `*pos`. No allocation.
+fn push_hex(buf: &mut [u8], pos: &mut usize, mut val: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    push_str(buf, pos, b"0x");
+    if val == 0 {
+        push_str(buf, pos, b"0");
+        return;
+    }
+    let mut tmp = [0u8; 16];
+    let mut n = 0;
+    while val != 0 {
+        tmp[n] = HEX[val & 0xf];
+        val >>= 4;
+        n += 1;
+    }
+    for i in (0..n).rev() {
+        push_str(buf, pos, &[tmp[i]]);
+    }
+}
+
+// ---- Native (non-Rust) crash handler: Windows ----
 //
 // A Rust panic hook sees none of: an access violation in `onnxruntime.dll` /
 // WASAPI / a GPU driver, an OOM abort, a double-panic abort, or a stack
@@ -428,6 +496,7 @@ fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
 // for the manual Windows Event Log / WER LocalDumps escalation instead.
 #[cfg(windows)]
 mod native {
+    use super::{push_hex, push_str};
     use std::ffi::c_void;
 
     const STATUS_BREAKPOINT: u32 = 0x8000_0003;
@@ -482,38 +551,6 @@ mod native {
             overlapped: *mut c_void,
         ) -> i32;
         fn CloseHandle(object: Handle) -> i32;
-    }
-
-    /// Append `s` (ASCII) into `buf` at `*pos`, truncating silently if it
-    /// wouldn't fit — never panics, never allocates.
-    fn push_str(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
-        for &b in s {
-            if *pos >= buf.len() {
-                return;
-            }
-            buf[*pos] = b;
-            *pos += 1;
-        }
-    }
-
-    /// Append `0x` + hex digits of `val` into `buf` at `*pos`. No allocation.
-    fn push_hex(buf: &mut [u8], pos: &mut usize, mut val: usize) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        push_str(buf, pos, b"0x");
-        if val == 0 {
-            push_str(buf, pos, b"0");
-            return;
-        }
-        let mut tmp = [0u8; 16];
-        let mut n = 0;
-        while val != 0 {
-            tmp[n] = HEX[val & 0xf];
-            val >>= 4;
-            n += 1;
-        }
-        for i in (0..n).rev() {
-            push_str(buf, pos, &[tmp[i]]);
-        }
     }
 
     // The whole body is already an unsafe context (this is an `unsafe fn`),
@@ -573,4 +610,125 @@ mod native {
 #[cfg(windows)]
 fn install_native_handler() {
     native::install();
+}
+
+// ---- Native (non-Rust) crash handler: macOS/Linux ----
+//
+// The POSIX counterpart to Windows' native handler above: a Rust panic hook
+// sees none of SIGSEGV (access violation, incl. in `libonnxruntime`/CoreAudio/
+// ALSA/a GPU driver), SIGBUS, SIGILL, SIGABRT (OOM abort, double-panic abort),
+// or SIGFPE. `sigaction` catches those. The handler runs on the faulting
+// thread over a possibly-corrupt heap/stack, so — same discipline as the
+// Windows handler — it allocates nothing, formats nothing through `format!`,
+// takes no mutex, and writes via raw `libc::open`/`write`/`close` against a
+// precomputed path ([`LOG_PATH_C`]).
+//
+// Rust's own runtime already installs a SIGSEGV/SIGBUS handler (stack-overflow
+// guard-page detection) before `main` runs, so overwriting it outright would
+// silently disable that diagnostic. Instead the previous `sigaction` for each
+// signal is saved at install time and chained to (called) after logging;
+// if there was no real previous handler (`SIG_DFL`/`SIG_IGN`), the disposition
+// is reset to default and the signal is re-raised so the OS still terminates
+// the process (and produces a core dump where enabled) the normal way instead
+// of looping.
+#[cfg(unix)]
+mod native_unix {
+    use super::{push_hex, push_str};
+    use std::os::raw::c_int;
+    use std::sync::OnceLock;
+
+    const HANDLED: [c_int; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGABRT, libc::SIGFPE];
+
+    static OLD_SEGV: OnceLock<libc::sigaction> = OnceLock::new();
+    static OLD_BUS: OnceLock<libc::sigaction> = OnceLock::new();
+    static OLD_ILL: OnceLock<libc::sigaction> = OnceLock::new();
+    static OLD_ABRT: OnceLock<libc::sigaction> = OnceLock::new();
+    static OLD_FPE: OnceLock<libc::sigaction> = OnceLock::new();
+
+    fn old_slot(sig: c_int) -> &'static OnceLock<libc::sigaction> {
+        match sig {
+            libc::SIGSEGV => &OLD_SEGV,
+            libc::SIGBUS => &OLD_BUS,
+            libc::SIGILL => &OLD_ILL,
+            libc::SIGABRT => &OLD_ABRT,
+            libc::SIGFPE => &OLD_FPE,
+            _ => unreachable!("install() only registers signals in HANDLED"),
+        }
+    }
+
+    fn log_native_crash(sig: c_int, info: *mut libc::siginfo_t) {
+        let Some(path) = super::LOG_PATH_C.get() else { return };
+        let mut buf = [0u8; 512];
+        let mut pos = 0usize;
+        push_str(&mut buf, &mut pos, b"\n==== NATIVE CRASH (signal) ====\nsignal=");
+        push_hex(&mut buf, &mut pos, sig as usize);
+        push_str(&mut buf, &mut pos, b" address=");
+        // SAFETY: `info` is either null (checked) or the pointer libc handed
+        // this handler; `si_addr` is only meaningful for SIGSEGV/SIGBUS/
+        // SIGILL/SIGFPE but is safe to read (garbage, not UB) for the others.
+        let addr = if info.is_null() { 0usize } else { unsafe { (*info).si_addr() as usize } };
+        push_hex(&mut buf, &mut pos, addr);
+        push_str(&mut buf, &mut pos, b"\n");
+        unsafe {
+            let fd = libc::open(
+                path.as_ptr(),
+                libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
+                0o644 as libc::mode_t,
+            );
+            if fd >= 0 {
+                libc::write(fd, buf.as_ptr() as *const std::ffi::c_void, pos);
+                libc::close(fd);
+            }
+        }
+    }
+
+    /// Call the signal's previous disposition if it was a real handler
+    /// function, else restore `SIG_DFL` and re-raise so the process still
+    /// terminates normally instead of looping back into this handler forever.
+    unsafe fn chain_or_default(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut std::ffi::c_void) {
+        if let Some(old) = old_slot(sig).get() {
+            let ptr = old.sa_sigaction;
+            if ptr != libc::SIG_DFL && ptr != libc::SIG_IGN {
+                if old.sa_flags & libc::SA_SIGINFO != 0 {
+                    let f: extern "C" fn(c_int, *mut libc::siginfo_t, *mut std::ffi::c_void) = std::mem::transmute(ptr);
+                    f(sig, info, ctx);
+                } else {
+                    let f: extern "C" fn(c_int) = std::mem::transmute(ptr);
+                    f(sig);
+                }
+                return;
+            }
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+
+    unsafe extern "C" fn handler(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut std::ffi::c_void) {
+        log_native_crash(sig, info);
+        chain_or_default(sig, info, ctx);
+    }
+
+    unsafe fn install_one(sig: c_int, old_slot: &OnceLock<libc::sigaction>) {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = handler as usize;
+        act.sa_flags = libc::SA_SIGINFO;
+        libc::sigemptyset(&mut act.sa_mask);
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(sig, &act, &mut old) == 0 {
+            let _ = old_slot.set(old);
+        }
+    }
+
+    pub(super) fn install() {
+        for &sig in &HANDLED {
+            unsafe {
+                install_one(sig, old_slot(sig));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn install_native_handler() {
+    native_unix::install();
 }

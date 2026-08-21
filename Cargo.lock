@@ -4347,6 +4347,7 @@ dependencies = [
  "http",
  "iroh",
  "iroh-tickets",
+ "libc",
  "midir",
  "midly",
  "ort",

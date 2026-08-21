@@ -70,6 +70,13 @@ serde = { version = "1", features = ["derive"] }
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 
+# Raw sigaction/open/write/close bindings for the native (non-Rust) crash
+# handler on macOS/Linux (see diag.rs's native_unix module) — the POSIX
+# counterpart to Windows' SetUnhandledExceptionFilter. Just libc bindings, no
+# runtime weight.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.dev]
 # Optimize the audio / pitch-detection math loops even in dev builds.
 opt-level = 1
