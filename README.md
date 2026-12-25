@@ -83,8 +83,9 @@ Working today:
 
 Known limitation: the microphone path is **laggy and imprecise** today — Basic
 Pitch is an offline model run in a sliding window, so attacks appear late,
-releases linger, and ghost notes occur. Fixing this is the roadmap. The MIDI
-path does not have this problem.
+releases linger, and ghost notes occur. Fixing this is the roadmap. Until
+then the app shows a warning while it uses the microphone: connect a MIDI piano,
+which doesn't have this problem.
 
 ## Build & run from source
 

@@ -34,13 +34,18 @@ const TARGET_SR: u32 = 22050;
 /// Fixed model input length in samples: `22050*2 - 256`.
 const N_SAMPLES: usize = 43844;
 
-/// Re-run inference once this many fresh resampled samples have arrived
-/// (~0.05 s). Lower = lower latency and a higher refresh rate; the loop only
+/// Re-run inference once this many fresh resampled samples have arrived (~0.1 s).
+/// Lower = lower latency, but every pass analyses the whole 2 s window again, so
+/// the processor use is inversely proportional to it. Must stay below what
+/// `ONSET_TAIL` covers, or an attack can fall between two passes. The loop only
 /// ever analyses the freshest audio, so if inference can't keep up it just runs
-/// as fast as it can rather than backlogging. All the hop-based hysteresis
-/// counters below are in *hops*, so a shorter hop shrinks their latency too
-/// without weakening the flicker/sustain protection.
-const HOP_TARGET: usize = 1102;
+/// as fast as it can rather than backlogging.
+const HOP_TARGET: usize = 2204;
+
+/// The hop (~0.05 s) while a note is waiting for confirmation, i.e. one of the
+/// hysteresis counters below is running. They count in these hops, so looking
+/// less often the rest of the time doesn't make them slower.
+const HOP_CONFIRM: usize = 1102;
 
 /// Number of trailing posteriorgram frames to average for the *note* (sustain)
 /// grid when deciding which notes are *currently* sounding (the newest audio is
@@ -134,6 +139,7 @@ pub fn run(
     let mut window: Vec<f32> = Vec::with_capacity(N_SAMPLES + 16384);
     let mut scratch: Vec<f32> = Vec::new();
     let mut new_count: usize = 0;
+    let mut hop = HOP_TARGET;
 
     // Per-MIDI-note emission state + hysteresis counters.
     let mut on = [false; 128];
@@ -165,7 +171,7 @@ pub fn run(
             window.drain(..drop);
         }
 
-        if new_count < HOP_TARGET {
+        if new_count < hop {
             continue; // not enough new audio yet
         }
         new_count = 0;
@@ -193,6 +199,9 @@ pub fn run(
         // false), which would run inference on garbage and could wedge a note on
         // (R42).
         let is_silent = !sig_rms.is_finite() || sig_rms < silence_rms;
+        // A muted mic is handled like silence: held notes are released and the
+        // model, by far the most expensive part of the app, doesn't run.
+        let is_silent = is_silent || tunables.muted.load(std::sync::atomic::Ordering::Relaxed);
         let Frames { note, onset } = if is_silent {
             Frames::default()
         } else {
@@ -210,6 +219,7 @@ pub fn run(
         // accumulate absent-frames and release — a ~5×/s strobe on any note
         // whose posterior sits between them.
         let frame_off = frame_off.min(trig_thresh);
+        let mut changed = false;
         for k in 0..KEY_COUNT {
             let m = (MIDI_LOW as usize) + k;
             // Sanitize a non-finite posterior to 0.0: a NaN `note_p` never
@@ -229,6 +239,7 @@ pub fn run(
                         on[m] = false;
                         present[m] = 0;
                         let _ = note_tx.send(NoteMsg::Off(m as u8));
+                        changed = true;
                     }
                 } else {
                     absent[m] = 0;
@@ -255,6 +266,7 @@ pub fn run(
                     false
                 };
                 if triggered {
+                    changed = true;
                     on[m] = true;
                     absent[m] = 0;
                     present[m] = 0;
@@ -264,6 +276,12 @@ pub fn run(
                 }
             }
         }
+        if changed {
+            crate::wake::gui();
+        }
+        // `absent` only counts for sounding notes; it keeps its last value after.
+        let confirming = (0..128).any(|m| if on[m] { absent[m] > 0 } else { present[m] > 0 });
+        hop = if confirming { HOP_CONFIRM } else { HOP_TARGET };
     }
 
     // Release anything still held on shutdown.
@@ -278,7 +296,10 @@ fn load_model() -> Result<Session, Box<dyn std::error::Error>> {
     preload_runtime()?;
     let mut builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
-        .with_intra_threads(2)?;
+        .with_intra_threads(2)?
+        // Let the second thread sleep between passes instead of busy-waiting for
+        // the next one. Costs no measurable latency.
+        .with_intra_op_spinning(false)?;
     // The model ships inside the exe (see bundle.rs); nothing to find on disk.
     Ok(builder.commit_from_memory(crate::bundle::MODEL)?)
 }

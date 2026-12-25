@@ -57,6 +57,8 @@ pub struct InferenceTunables {
     pub silence_rms: SharedF32,
     pub norm_max_gain: SharedF32,
     pub frame_off: SharedF32,
+    /// The player muted the mic: don't run the model at all.
+    pub muted: Arc<AtomicBool>,
 }
 
 impl InferenceTunables {
@@ -65,6 +67,7 @@ impl InferenceTunables {
             silence_rms: SharedF32::new(silence_rms),
             norm_max_gain: SharedF32::new(norm_max_gain),
             frame_off: SharedF32::new(frame_off),
+            muted: Arc::new(AtomicBool::new(false)),
         }
     }
 }

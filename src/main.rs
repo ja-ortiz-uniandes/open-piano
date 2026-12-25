@@ -32,6 +32,7 @@ mod roll;
 mod score;
 mod synth;
 mod update;
+mod wake;
 
 use eframe::egui;
 
@@ -143,9 +144,10 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         "open-piano",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            wake::install(&cc.egui_ctx);
             #[cfg(target_os = "macos")]
-            mac_quit::install(&_cc.egui_ctx);
+            mac_quit::install();
             Ok(Box::new(PianoApp::new(prefs, last_run, native_decorations)))
         }),
     );
@@ -186,6 +188,13 @@ const DEFAULT_REMOTE_NAME: &str = "Peer";
 /// color syncs regardless of who connects first, and recovers from a dropped
 /// announcement, at a negligible 1 datagram/sec.
 const COLOR_HEARTBEAT: Duration = Duration::from_secs(1);
+
+/// How often to redraw while nothing on screen moves. Covers what changes without
+/// anyone asking for a frame: status texts, timers, the heartbeat above.
+const IDLE_REDRAW: Duration = Duration::from_millis(100);
+
+/// How long to keep redrawing at full rate after the last mouse or keyboard event.
+const AWAKE_AFTER_INPUT: Duration = Duration::from_millis(500);
 
 /// How stale `prefs.last_join_at` can be before the `↻ Rejoin` button (and
 /// `auto_rejoin`) stop offering to restore it — a session from last week
@@ -667,6 +676,8 @@ struct PianoApp {
     // Pointer-stillness tracking, used to expand the "keyboard locked" tooltip
     // shown while recording after ~1 s of the mouse sitting still.
     pointer_still_since: Instant,
+    // Last mouse, touch or keyboard activity; see `is_moving`.
+    last_ui_input: Instant,
     last_pointer_pos: Option<egui::Pos2>,
 
     // --- colors (sRGB) ---
@@ -964,6 +975,7 @@ impl PianoApp {
             playback_echo_until: [None; 128],
             mouse_note: None,
             pointer_still_since: Instant::now(),
+            last_ui_input: Instant::now(),
             last_pointer_pos: None,
             local_color: prefs.local_color,
             color_customized: prefs.local_color != DEFAULT_LOCAL_COLOR,
@@ -1381,6 +1393,7 @@ impl PianoApp {
 
     fn pump_input(&mut self) {
         self.release_on_backend_switch();
+        self.input.tunables.muted.store(self.mic_muted, std::sync::atomic::Ordering::Relaxed);
 
         // Only the microphone backend can hear the synth bleed back; a MIDI piano
         // makes its own sound and the mic isn't even running, so we never gate
@@ -1521,6 +1534,34 @@ impl PianoApp {
             let holdoff = Duration::from_millis(self.prefs.echo_holdoff_ms);
             self.echo_until[n] = Some(Instant::now() + holdoff);
         }
+    }
+
+    /// Whether the picture is changing by itself right now.
+    fn is_moving(&mut self, ctx: &egui::Context) -> bool {
+        // Window drags and similar catch up with the pointer over several frames, so
+        // stay awake while a button is down and for a moment after any input.
+        if ctx.input(|i| i.pointer.any_down() || !i.events.is_empty()) {
+            self.last_ui_input = Instant::now();
+        }
+        self.last_ui_input.elapsed() < AWAKE_AFTER_INPUT
+            || !self.roll.is_paused()
+            || self.playback.as_ref().is_some_and(|pb| pb.is_moving())
+            || self.metro.enabled
+            || self.scrollback.is_some()
+            || self.falling_scrollback.is_some()
+    }
+
+    /// Says that playing through the microphone is a degraded experience.
+    fn mic_warning(&self, ui: &mut egui::Ui) {
+        ui.colored_label(
+            egui::Color32::from_rgb(210, 170, 60),
+            "⚠ Limited experience with a microphone. Connect a MIDI piano for the best results.",
+        )
+        .on_hover_text(
+            "Notes heard through the microphone can come late, be missed or be \
+             wrong. With a MIDI piano (usually a USB cable) every note is exact. \
+             It is used automatically as soon as you plug it in.",
+        );
     }
 
     /// Record toggle + live status for the training-data capture harness. A
@@ -2558,6 +2599,7 @@ impl PianoApp {
         // only meaningful when the microphone fallback is active.
         if self.input.source() == Source::Microphone {
             ui.add_space(2.0);
+            self.mic_warning(ui);
             ui.horizontal(|ui| {
                 ui.label("Detection threshold:");
                 if ui
@@ -4626,6 +4668,12 @@ impl eframe::App for PianoApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.roll.is_paused() {
+            // Frames are far apart while nothing moves. Bring the paused clock up to
+            // date before a note can start it, or the time since the last frame
+            // would be added behind that note.
+            self.roll.tick(Instant::now());
+        }
         self.frame_onsets.clear(); // repopulated by pump_input below
         self.pump_input();
         self.pump_network();
@@ -4920,6 +4968,11 @@ impl eframe::App for PianoApp {
                     ui.label(model);
                     ui.separator();
                     ui.label(&self.net_status);
+                    // The settings show this too, when they're open.
+                    if self.config_collapsed && self.input.source() == Source::Microphone {
+                        ui.separator();
+                        self.mic_warning(ui);
+                    }
                     // Previous run never got to clean up after itself (crash,
                     // hang, Task-Manager kill) — see diag.rs. Dismissible, and
                     // never a modal: the app must stay playable regardless.
@@ -5384,8 +5437,14 @@ impl eframe::App for PianoApp {
             }
         });
 
-        // Keep redrawing for smooth real-time updates.
-        ctx.request_repaint();
+        // Redraw at the display's rate while something moves, and only now and then
+        // otherwise. Notes and packets don't wait for that (see wake.rs), and egui
+        // redraws by itself for input and its own animations.
+        if self.is_moving(ctx) {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(IDLE_REDRAW);
+        }
     }
 }
 

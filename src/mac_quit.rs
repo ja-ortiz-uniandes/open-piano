@@ -11,9 +11,7 @@
 //! logout or shutdown for no reason.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
 
-use eframe::egui;
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
@@ -27,8 +25,6 @@ const TERMINATE_NOW: usize = 1;
 static HOLD: AtomicBool = AtomicBool::new(false);
 /// A quit was refused and the GUI hasn't picked it up yet.
 static REQUESTED: AtomicBool = AtomicBool::new(false);
-/// For waking the GUI when a quit is refused.
-static GUI: OnceLock<egui::Context> = OnceLock::new();
 
 /// Refuse to quit from now on (or stop refusing). Call every frame.
 pub fn hold(hold: bool) {
@@ -60,18 +56,13 @@ extern "C" fn should_terminate(_this: &AnyObject, _cmd: Sel, app: &AnyObject) ->
         }
         let () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
     }
-    if let Some(gui) = GUI.get() {
-        gui.request_repaint();
-    }
+    crate::wake::gui();
     TERMINATE_CANCEL
 }
 
 /// Hook into the running application. Call once on the main thread, after the
 /// event loop has set its delegate (any time from app creation on).
-pub fn install(gui: &egui::Context) {
-    if GUI.set(gui.clone()).is_err() {
-        return;
-    }
+pub fn install() {
     // SAFETY: runs on the main thread; `should_terminate` has the signature the
     // type encoding below declares, as `applicationShouldTerminate:` requires.
     let added = unsafe {

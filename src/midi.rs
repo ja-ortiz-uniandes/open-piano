@@ -114,9 +114,11 @@ pub fn connect_to(
                 if let Some(msg) = parse_midi(message) {
                     // UI gone -> ignore; nothing else to do from the MIDI callback.
                     let _ = note_tx.send(msg);
+                    crate::wake::gui();
                 }
                 if let Some(level) = parse_pedal(message) {
                     let _ = pedal_tx.send(level);
+                    crate::wake::gui();
                 }
             },
             (),

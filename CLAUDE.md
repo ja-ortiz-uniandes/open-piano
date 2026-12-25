@@ -145,6 +145,10 @@ pedal send-on-change for the established patterns).
   Quit bypasses the window's close request, so this adds the missing
   `applicationShouldTerminate:` to winit's app delegate.
 
+- **`wake.rs`**: lets other threads wake the GUI. It only redraws about 10 times a
+  second while nothing moves (`PianoApp::is_moving`), so anything put in a channel
+  for the GUI that can't wait 100 ms (notes, pedal, packets) needs a `wake::gui()`.
+
 ## Threading model (important)
 
 - GUI thread: egui `update()` only. Never blocks.

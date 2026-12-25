@@ -936,6 +936,11 @@ impl PlaybackEngine {
         self.drive_auto(synth);
     }
 
+    /// Whether the picture changes by itself, i.e. `tick` has something to advance.
+    pub fn is_moving(&self) -> bool {
+        self.loop_state.pad_left_s.is_some() || (self.playing && !self.finished)
+    }
+
     fn begin_loop_pad(&mut self, seg_end: f64) {
         // Park just *inside* the segment so current_segment_index still
         // resolves to the looping segment when the pad ends.

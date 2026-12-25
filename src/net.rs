@@ -615,12 +615,14 @@ async fn relay_session(
                             conn.close(0u32.into(), b"closed");
                             return SessionEnd::UiGone;
                         }
+                        crate::wake::gui();
                     }
                 }
                 Err(e) => {
                     diag::log(Area::Net, format!("session ended: peer disconnected ({e})"));
                     let _ = events.send(NetEvent::Disconnected);
                     let _ = events.send(NetEvent::Status(format!("Peer disconnected: {e}")));
+                    crate::wake::gui();
                     return SessionEnd::PeerGone;
                 }
             },
