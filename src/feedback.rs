@@ -44,7 +44,17 @@ struct Message {
     #[serde(flatten)]
     system: Option<System>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     log: Option<String>,
+}
+
+/// What the rest of the app knows that can go along.
+pub struct About {
+    /// Performance level and input, in words.
+    pub setup: String,
+    /// The connection to the other player (see `link.rs`), if there was one.
+    pub connection: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -57,7 +67,11 @@ struct System {
 
 impl Message {
     fn is_empty(&self) -> bool {
-        self.description.is_none() && self.contact.is_none() && self.system.is_none() && self.log.is_none()
+        self.description.is_none()
+            && self.contact.is_none()
+            && self.system.is_none()
+            && self.connection.is_none()
+            && self.log.is_none()
     }
 
     fn pack(&self, screenshot: Option<&egui::ColorImage>) -> Vec<u8> {
@@ -96,6 +110,7 @@ pub struct Feedback {
     description: String,
     contact: String,
     with_system: bool,
+    with_connection: bool,
     with_log: bool,
     with_screenshot: bool,
     screenshot: Option<Screenshot>,
@@ -110,6 +125,7 @@ impl Feedback {
             description: String::new(),
             contact: String::new(),
             with_system: true,
+            with_connection: true,
             with_log: true,
             with_screenshot: false,
             screenshot: None,
@@ -170,8 +186,8 @@ impl Feedback {
         ctx.request_repaint();
     }
 
-    /// Call every frame. `setup` describes the performance level and the input.
-    pub fn show(&mut self, ctx: &egui::Context, setup: &str) {
+    /// Call every frame.
+    pub fn show(&mut self, ctx: &egui::Context, about: &About) {
         self.capture(ctx);
         if !matches!(self.stage, Stage::Open) {
             return;
@@ -193,9 +209,9 @@ impl Feedback {
                     }
                     status => {
                         let max_h = (ctx.screen_rect().height() - 170.0).max(60.0);
-                        egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| self.form(ui, setup));
+                        egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| self.form(ui, about));
                         ui.separator();
-                        self.send_row(ui, setup, &status);
+                        self.send_row(ui, about, &status);
                         return;
                     }
                 }
@@ -210,7 +226,7 @@ impl Feedback {
         self.enlarged_window(ctx);
     }
 
-    fn form(&mut self, ui: &mut egui::Ui, setup: &str) {
+    fn form(&mut self, ui: &mut egui::Ui, about: &About) {
         ui.label("Tell us what is wrong or what could be better. Every part is optional.");
         ui.add_space(4.0);
         ui.add(
@@ -231,8 +247,13 @@ impl Feedback {
         ui.add_space(6.0);
         ui.checkbox(&mut self.with_system, "Include system info");
         ui.indent("system", |ui| {
-            ui.weak(format!("open-piano {}, {}, {setup}", env!("CARGO_PKG_VERSION"), report::system()));
+            ui.weak(format!("open-piano {}, {}, {}", env!("CARGO_PKG_VERSION"), report::system(), about.setup));
         });
+        if let Some(connection) = &about.connection {
+            ui.checkbox(&mut self.with_connection, "Include connection details")
+                .on_hover_text("If both players send feedback, the session's code shows that it is about the same session.");
+            ui.indent("connection", |ui| ui.weak(connection));
+        }
         ui.checkbox(&mut self.with_log, "Include the technical log");
         ui.indent("log", |ui| {
             ui.weak("What the app did since you opened it, without your name, songs or invite codes.");
@@ -256,10 +277,10 @@ impl Feedback {
         }
     }
 
-    fn send_row(&mut self, ui: &mut egui::Ui, setup: &str, status: &Status) {
+    fn send_row(&mut self, ui: &mut egui::Ui, about: &About, status: &Status) {
         ui.horizontal(|ui| {
             let sending = *status == Status::Sending;
-            let message = self.message(setup);
+            let message = self.message(about);
             let ready = !sending && (!message.is_empty() || self.with_screenshot);
             if ui.add_enabled(ready, egui::Button::new("Send")).clicked() {
                 self.send(ui.ctx(), message);
@@ -294,7 +315,7 @@ impl Feedback {
 
     /// Everything the player chose to send, except the screenshot. Without the log's
     /// text and an id, which only [`Self::send`] adds.
-    fn message(&self, setup: &str) -> Message {
+    fn message(&self, about: &About) -> Message {
         let text = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         Message {
             id: String::new(),
@@ -303,8 +324,9 @@ impl Feedback {
             system: self.with_system.then(|| System {
                 version: env!("CARGO_PKG_VERSION"),
                 system: report::system(),
-                setup: setup.to_string(),
+                setup: about.setup.clone(),
             }),
+            connection: about.connection.clone().filter(|_| self.with_connection),
             log: self.with_log.then(String::new),
         }
     }
@@ -478,13 +500,18 @@ mod tests {
     #[test]
     fn only_what_was_chosen_is_in_the_message() {
         let mut f = Feedback::new();
-        let message = f.message("Balanced (automatic), microphone");
+        let about = About {
+            setup: "Balanced (automatic), microphone".into(),
+            connection: Some("Session AAAA-0000".into()),
+        };
+        let message = f.message(&about);
         assert!(!message.is_empty() && message.system.is_some() && message.log.is_some());
-        (f.with_system, f.with_log) = (false, false);
+        assert_eq!(message.connection, about.connection);
+        (f.with_system, f.with_connection, f.with_log) = (false, false, false);
         f.description = "  \n".into();
-        assert!(f.message("").is_empty());
+        assert!(f.message(&about).is_empty());
         f.description = " Stuck key \n".into();
-        let mut message = f.message("");
+        let mut message = f.message(&about);
         message.id = "1".into();
         assert_eq!(message.pack(None), b"{\"id\":\"1\",\"description\":\"Stuck key\"}\n");
     }

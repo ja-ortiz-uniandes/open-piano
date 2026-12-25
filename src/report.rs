@@ -86,6 +86,11 @@ pub fn log_to_send(log: &str) -> String {
     redact(&shorten(log), &Personal::of_this_user())
 }
 
+/// `text` without anything that could tell who or where the player is.
+pub fn without_personal_details(text: &str) -> String {
+    redact(text, &Personal::of_this_user())
+}
+
 /// What ended the session with this log: kind and signature.
 fn cause(log: &str) -> (&'static str, String) {
     let field = |text: &str, name: &str| {

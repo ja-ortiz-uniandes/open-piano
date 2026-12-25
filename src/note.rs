@@ -147,6 +147,23 @@ pub enum Packet {
     /// datagram converges. Status `0xB6`, `u8` count then that many big-endian
     /// `f64`s (count capped at 255 — far more manual breaks than a session has).
     Separators(Vec<f64>),
+    /// The sending app in a few words: version, type of system, input, and the
+    /// delay and losses it sees. Not shown on the keyboard or the roll: it is for
+    /// the feedback window (see `link.rs`), so one player's message also tells about
+    /// the other end. Re-sent on the heartbeat. It comes from outside, so only the
+    /// characters such a summary needs are let through. Status `0xB7`, `u8` length,
+    /// then ASCII text.
+    About(String),
+}
+
+/// Longest [`Packet::About`] text.
+const MAX_ABOUT: usize = 200;
+
+fn sanitize_about(text: impl Iterator<Item = u8>) -> String {
+    text.map(char::from)
+        .filter(|c| c.is_ascii_alphanumeric() || " ,.%()_-".contains(*c))
+        .take(MAX_ABOUT)
+        .collect()
 }
 
 /// Pack the per-key pinned flags into the wire bitmask (see [`Packet::Held`]).
@@ -275,6 +292,12 @@ impl Packet {
                 }
                 buf
             }
+            Packet::About(text) => {
+                let text = sanitize_about(text.bytes());
+                let mut buf = vec![0xB7, text.len() as u8];
+                buf.extend_from_slice(text.as_bytes());
+                buf
+            }
         }
     }
 
@@ -367,6 +390,10 @@ impl Packet {
                     .collect();
                 Some(Packet::Separators(times))
             }
+            0xB7 if buf.len() >= 2 => {
+                let text = buf.get(2..2 + buf[1] as usize)?;
+                Some(Packet::About(sanitize_about(text.iter().copied())))
+            }
             _ => None,
         }
     }
@@ -403,6 +430,7 @@ mod tests {
             Packet::Live { seq: 65_536, mask: [0b1010_1010; HELD_MASK_BYTES] },
             Packet::Separators(vec![]),
             Packet::Separators(vec![3.0, 5.5, 128.25]),
+            Packet::About("open-piano 0.14.0, macos aarch64, MIDI piano, 0.3% lost".to_string()),
             Packet::Held {
                 seq: 1,
                 mask: pack_held(&{
@@ -416,6 +444,17 @@ mod tests {
         ] {
             assert_eq!(Packet::decode(&p.encode()), Some(p.clone()), "roundtrip {p:?}");
         }
+    }
+
+    #[test]
+    fn the_other_apps_summary_is_cleaned() {
+        let mut wire = vec![0xB7, 26];
+        wire.extend(b"0.14.0 <b>[a](http://x)\n@");
+        assert_eq!(Packet::decode(&wire), None, "shorter than it says");
+        wire[1] = 25;
+        assert_eq!(Packet::decode(&wire), Some(Packet::About("0.14.0 ba(httpx)".into())));
+        let long = Packet::About("x".repeat(1000)).encode();
+        assert_eq!(Packet::decode(&long), Some(Packet::About("x".repeat(MAX_ABOUT))));
     }
 
     #[test]

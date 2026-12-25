@@ -21,6 +21,7 @@ mod diag;
 mod feedback;
 mod inference;
 mod input;
+mod link;
 #[cfg(target_os = "macos")]
 mod mac_quit;
 mod midi;
@@ -793,6 +794,8 @@ struct PianoApp {
     show_about: bool,
     // The Help > Send feedback window.
     feedback: feedback::Feedback,
+    /// What is known about the connection to the other player, for the feedback window.
+    link: link::Link,
 
     // --- crash diagnostics (see diag.rs) ---
     // Set at startup when the *previous* run of this app never got to clean up
@@ -1038,6 +1041,7 @@ impl PianoApp {
             updater: update::start(),
             show_about: false,
             feedback: feedback::Feedback::new(),
+            link: link::Link::default(),
             last_unclean: last_run.unclean,
             show_crash_report: false,
             crash_report_source: (diag::log_path(), 0),
@@ -1171,6 +1175,20 @@ impl PianoApp {
         }
     }
 
+    /// Tell the other app about this one, for its feedback window (see `link.rs`).
+    fn send_about(&self) {
+        if let Some(peer) = &self.peer {
+            peer.send(Packet::About(self.link.about_this_side(self.input_in_words())));
+        }
+    }
+
+    fn input_in_words(&self) -> &'static str {
+        match self.input.source() {
+            Source::Midi => "MIDI piano",
+            Source::Microphone => "microphone",
+        }
+    }
+
     /// Broadcast our per-beat click pitch/volume tables to the peer, so both
     /// sides' clicks sound identical (see `Packet::MetroBeatTable`). Sent
     /// immediately on every Preferences edit, on connect, and alongside the
@@ -1293,6 +1311,7 @@ impl PianoApp {
         self.peer_connected = false;
         // Fresh session: re-anchor the metronome (we're the authority now).
         self.metro.next_beat_at = None;
+        self.link.start(true);
         self.peer = Some(net::host(Some(self.endpoint_secret())));
     }
 
@@ -1316,6 +1335,7 @@ impl PianoApp {
         self.peer_connected = false;
         // As a follower we no longer own the grid; wait for the host's markers.
         self.metro.next_beat_at = None;
+        self.link.start(false);
         self.peer = Some(net::join(code, Some(self.endpoint_secret())));
     }
 
@@ -1813,6 +1833,7 @@ impl PianoApp {
         match score::Score::load(&path) {
             Ok(s) => {
                 self.peer = None;
+                self.link.disconnected();
                 self.invite = None;
                 self.clear_remote_keys();
                 self.net_status = "Not connected".to_string();
@@ -2642,6 +2663,7 @@ impl PianoApp {
                 ui.separator();
                 if ui.small_button("Cancel").on_hover_text("Stop trying to connect").clicked() {
                     self.peer = None;
+                    self.link.disconnected();
                     self.net_status = "Not connected".to_string();
                 }
             }
@@ -4528,11 +4550,8 @@ impl PianoApp {
             performance::Mode::Auto => "automatic",
             _ => "chosen",
         };
-        let input = match self.input.source() {
-            Source::Midi => "MIDI piano",
-            Source::Microphone => "microphone",
-        };
-        self.feedback.show(ctx, &format!("{} ({chosen}), {input}", self.performance().label()));
+        let setup = format!("{} ({chosen}), {}", self.performance().label(), self.input_in_words());
+        self.feedback.show(ctx, &feedback::About { setup, connection: self.link.describe() });
         self.feedback.tidy();
     }
 
@@ -4639,6 +4658,7 @@ impl PianoApp {
                     // Fresh connection: remote state is unknown (this may be a
                     // reconnect mid-chord), and the peer needs our color.
                     self.peer_connected = true;
+                    self.link.connected();
                     // Session restore (4.3): only ever recorded on an actual
                     // successful connection, never a typo or unreachable host —
                     // `join_ticket` still holds the code from whenever it was
@@ -4671,6 +4691,7 @@ impl PianoApp {
                     self.local_color = self.prefs.local_color;
                     self.send_color();
                     self.send_name();
+                    self.send_about();
                     // Only the metronome authority (host) broadcasts the click
                     // table on connect — a follower staying silent is what stops
                     // the two sides *swapping* tables (each sending before it
@@ -4706,6 +4727,7 @@ impl PianoApp {
                 }
                 NetEvent::Disconnected => {
                     self.peer_connected = false;
+                    self.link.disconnected();
                     // Stop mirroring the peer's breaks; our own stay on our roll.
                     self.remote_separators.clear();
                     self.sep_anchor = 0.0;
@@ -4811,6 +4833,10 @@ impl PianoApp {
                     }
                 }
                 NetEvent::Packet(Packet::Name(name)) => self.remote_name = name,
+                NetEvent::Packet(Packet::About(other)) => self.link.heard_about(other),
+                NetEvent::SessionCode(code) => self.link.set_code(code),
+                NetEvent::Figures(figures) => self.link.measured(figures),
+                NetEvent::Problem { what, dropped } => self.link.problem(&what, dropped),
                 NetEvent::Packet(Packet::MetroCtl { on, bpm }) => {
                     // Follower → host request: the authority adopts it as the new
                     // grid and echoes authoritative state back.
@@ -4881,6 +4907,7 @@ impl PianoApp {
             // already tears down, plus the session state that only makes
             // sense while a thread actually exists to act on it.
             self.peer_connected = false;
+            self.link.disconnected();
             self.remote_separators.clear();
             self.sep_anchor = 0.0;
             self.metro_ctl_pending = None;
@@ -5118,6 +5145,7 @@ impl eframe::App for PianoApp {
             self.last_color_send = Instant::now();
             self.send_color();
             self.send_name();
+            self.send_about();
             // Live notes + pinned keys, re-sent unconditionally: the pin-clear
             // (H2) and a phrase's final note-off (H1) have no "next event" to
             // correct a lost datagram, so the periodic snapshot is the only
@@ -6762,6 +6790,7 @@ mod tests {
             ("performance.rs", include_str!("performance.rs")),
             ("feedback.rs", include_str!("feedback.rs")),
             ("input.rs", include_str!("input.rs")),
+            ("link.rs", include_str!("link.rs")),
             ("audio.rs", include_str!("audio.rs")),
             ("inference.rs", include_str!("inference.rs")),
             ("midi.rs", include_str!("midi.rs")),

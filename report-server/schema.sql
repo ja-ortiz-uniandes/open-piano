@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS feedback (
   version         TEXT,
   system          TEXT,
   setup           TEXT,
+  connection      TEXT,                  -- between the two players, since 0.14.0
   log             TEXT,
   screenshot      TEXT,                  -- key in the SCREENSHOTS storage
   screenshot_lost INTEGER NOT NULL DEFAULT 0,

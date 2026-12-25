@@ -79,7 +79,11 @@ Working today:
 - **Send feedback.** **Help ▸ Send feedback**, or the small button at the bottom right,
   sends the developer a message in your own words. You choose whether system info, the
   technical log and a screenshot of the app go along, and see the screenshot first.
-  Without a connection it is sent the next time you open the app. (`src/feedback.rs`)
+  Without a connection it is sent the next time you open the app. After a session with
+  another player it can also include how the connection was, at both ends: while
+  connected, the two apps tell each other their version, type of system, input, delay
+  and losses. A short code shows when both players write about the same session.
+  (`src/feedback.rs`, `src/link.rs`)
 - **Custom window chrome.** The app draws its own title bar — File/Edit menus on
   the left, minimize/maximize/close on the right — so the menus are always the
   topmost row, with window drag, double-click-to-maximize, and edge resizing.

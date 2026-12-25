@@ -99,11 +99,11 @@ async function receiveFeedback(request, env, ctx, origin) {
     }
   }
   await env.DB.prepare(
-    `INSERT OR IGNORE INTO feedback (id, description, contact, version, system, setup, log, screenshot, screenshot_lost)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT OR IGNORE INTO feedback (id, description, contact, version, system, setup, connection, log, screenshot, screenshot_lost)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).bind(
     feedback.id, feedback.description, feedback.contact, feedback.version, feedback.system, feedback.setup,
-    feedback.log, key, feedback.screenshot && !key ? 1 : 0,
+    feedback.connection, feedback.log, key, feedback.screenshot && !key ? 1 : 0,
   ).run();
   if (env.GITHUB_TOKEN) {
     ctx.waitUntil(openFeedbackIssues(env, origin).catch((e) => console.error(`GitHub: ${e.message}`)));
@@ -151,6 +151,7 @@ export function feedbackIssue(feedback, origin) {
   if (feedback.description) parts.push(`**What's wrong**\n\n${fenced(feedback.description)}`);
   if (feedback.contact) parts.push(`**How to reach them**\n\n${fenced(feedback.contact)}`);
   if (feedback.version) parts.push(`Version ${feedback.version}, ${feedback.system}, ${feedback.setup}`);
+  if (feedback.connection) parts.push(`**Connection to the other player**\n\n${fenced(feedback.connection)}`);
   if (feedback.screenshot) {
     parts.push(`[Screenshot](${origin}/screenshot/${feedback.screenshot}) (deleted after ${DAYS_KEPT} days)`);
   } else if (feedback.screenshot_lost) {
@@ -184,6 +185,7 @@ export function parseFeedback(bytes) {
   const ok =
     isText(f.id, 32) && /^[0-9a-f]{32}$/.test(f.id) &&
     optional(f.description, 10_000) && optional(f.contact, 400) && optional(f.log, 70_000) &&
+    optional(f.connection, 2_000) &&
     (f.version == null
       ? f.system == null && f.setup == null
       : isVersion(f.version) && isSystem(f.system) && isText(f.setup, 200) && /^[\w ,.:()-]+$/.test(f.setup)) &&
@@ -191,7 +193,7 @@ export function parseFeedback(bytes) {
   if (!ok) return null;
   const feedback = {
     id: f.id, description: f.description ?? null, contact: f.contact ?? null, version: f.version ?? null,
-    system: f.system ?? null, setup: f.setup ?? null, log: f.log ?? null, screenshot,
+    system: f.system ?? null, setup: f.setup ?? null, connection: f.connection ?? null, log: f.log ?? null, screenshot,
   };
   const { id, ...content } = feedback;
   return Object.values(content).some((v) => v !== null) ? feedback : null;

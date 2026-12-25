@@ -31,14 +31,15 @@ const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 0x0a, 3];
 const id = "0123456789abcdef0123456789abcdef";
 const full = {
   id, description: "The keys\nstay lit @someone", contact: "me@example.com", version: "0.13.0",
-  system: "macos aarch64", setup: "Save battery (automatic), MIDI piano", log: "log </details>",
+  system: "macos aarch64", setup: "Save battery (automatic), MIDI piano",
+  connection: "Session 7F3A-92C1, hosting\nDropped once", log: "log </details>",
 };
 const pack = (json, png = []) =>
   new Uint8Array([...new TextEncoder().encode(`${typeof json === "string" ? json : JSON.stringify(json)}\n`), ...png]);
 
 test("reads feedback with any of its parts", () => {
   assert.deepEqual(parseFeedback(pack(full, PNG)), { ...full, screenshot: new Uint8Array(PNG) });
-  const none = { description: null, contact: null, version: null, system: null, setup: null, log: null, screenshot: null };
+  const none = { description: null, contact: null, version: null, system: null, setup: null, connection: null, log: null, screenshot: null };
   assert.deepEqual(parseFeedback(pack({ id, description: "x" })), { ...none, id, description: "x" });
   assert.deepEqual(parseFeedback(pack({ id }, PNG)), { ...none, id, screenshot: new Uint8Array(PNG) });
 });
@@ -49,6 +50,7 @@ test("rejects feedback that is empty or malformed", () => {
     pack({ id: "x", description: "x" }), pack({ id, description: "x".repeat(10_001) }),
     pack({ id, description: "x" }, [1, 2, 3]), pack({ id, version: "0.13.0" }), pack({ id, system: "macos" }),
     pack({ ...full, setup: "[link](x)" }), pack({ ...full, log: 5 }),
+    pack({ ...full, connection: "x".repeat(2_001) }),
     new TextEncoder().encode(JSON.stringify(full)), pack({ id }, [...PNG, ...new Array(1_500_000).fill(0)]),
   ];
   for (const [i, bytes] of bad.entries()) assert.equal(parseFeedback(bytes), null, `case ${i}`);
@@ -101,7 +103,7 @@ test("feedback becomes one issue with everything in it, even when sent twice", a
   const [{ title, body, labels }] = issues;
   assert.equal(title, "Feedback: The keys");
   assert.deepEqual(labels, ["feedback"]);
-  for (const part of ["stay lit @someone", full.contact, full.version, full.system, full.setup, full.log]) {
+  for (const part of ["stay lit @someone", full.contact, full.version, full.system, full.setup, full.connection, full.log]) {
     assert.ok(body.includes(part), part);
   }
   const link = body.match(/https:\/\/service\.example(\/screenshot\/[0-9a-f]{32})/)[1];

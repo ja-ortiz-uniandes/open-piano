@@ -7,6 +7,8 @@ opens one issue per distinct problem in a private GitHub repository.
 It also receives what players write under Help > Send feedback (`src/feedback.rs`).
 Each message becomes an issue with the label `feedback`. Its screenshot is kept in
 Workers KV for 90 days; the issue links to it, and whoever has the link can see it.
+Two messages with the same session code are about the same session between two players.
+The code belongs to the host, so it stays the same in all sessions that player hosts.
 
 ```sh
 npx wrangler deploy                                        # publish a change

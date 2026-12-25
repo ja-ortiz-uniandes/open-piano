@@ -151,6 +151,12 @@ pedal send-on-change for the established patterns).
 - **`feedback.rs`**: Help ▸ Send feedback. Same service, but sent because the player
   pressed Send, so it doesn't depend on the notice. Whatever goes along must be visible
   in the window and optional.
+- **`link.rs`**: what is known about the connection, for the feedback window. The net
+  thread measures it (`NetEvent::Figures`) and reports what goes wrong
+  (`NetEvent::Problem`); `Packet::About` carries the other app's summary of itself.
+  `session_code` must give the same code in every version, or the messages of two
+  players can't be matched. A new part of a feedback message also needs a column,
+  the parser and the issue text in `report-server/`, deployed before the release.
 - **`mac_quit.rs`** (macOS only): makes Cmd+Q / Quit ask about an unsaved roll.
   Quit bypasses the window's close request, so this adds the missing
   `applicationShouldTerminate:` to winit's app delegate.

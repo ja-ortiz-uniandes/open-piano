@@ -4,6 +4,29 @@ All notable changes to open-piano are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-25
+
+### Added
+
+- **Feedback tells about the connection too.** After a session with another player,
+  Help ▸ Send feedback can also include how the connection was: direct or through a
+  relay, its delay and losses, how often it dropped and the last problem. A short
+  code shows when two messages are about the same session, even if the players never
+  managed to connect. You see all of it before you send it, and it has no names,
+  internet addresses or invite codes. (`src/link.rs`, `src/net.rs`, `src/feedback.rs`,
+  `report-server/`)
+- **It includes the other player's side.** While connected, the two apps tell each
+  other their version, type of system, whether they use a MIDI piano or a microphone,
+  and the delay and losses they see. Both players need this version for that.
+  (`src/link.rs`, `src/note.rs`)
+
+### Fixed
+
+- **The two players' metronomes click together again** when the connection starts
+  through a relay and then becomes direct. The joining player's clicks kept using the
+  relay's longer delay, so they could be off by a tenth of a second or more.
+  (`src/net.rs`)
+
 ## [0.13.0] - 2026-12-25
 
 ### Added

@@ -45,12 +45,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::endpoint::presets;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, ConnectionError, Path, PathList};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::diag::{self, Area};
+use crate::link::{self, Figures};
 use crate::note::Packet;
 
 /// Application-level protocol id required to match on both ends of a
@@ -101,6 +102,10 @@ const JOIN_BACKOFF: [Duration; 7] = [
 /// the schedule was mid-way through before this session started.
 const RECONNECT_RESET_AFTER: Duration = Duration::from_secs(20);
 
+/// How often a live connection is measured (see `link.rs`). The first time is after
+/// one interval, because the delay is only a guess right after connecting.
+pub const MEASURE_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Everything the net thread reports back to the UI, drained once per frame.
 #[derive(Debug, Clone)]
 pub enum NetEvent {
@@ -133,6 +138,14 @@ pub enum NetEvent {
         on: bool,
         one_way: Duration,
     },
+    /// The code both sides know this session by in feedback (`link::session_code`).
+    /// The first event of a session, unless the invite code was invalid.
+    SessionCode(String),
+    /// How the live connection is doing, every [`MEASURE_INTERVAL`].
+    Figures(Figures),
+    /// Something went wrong, for the feedback window. `dropped`: it ended a
+    /// connection, and not because the other player left.
+    Problem { what: String, dropped: bool },
 }
 
 /// A live networking session (hosting or joining). Dropping it disconnects
@@ -263,6 +276,9 @@ async fn run(
     let status = |s: String| {
         let _ = events.send(NetEvent::Status(s));
     };
+    let problem = |what: String| {
+        let _ = events.send(NetEvent::Problem { what, dropped: false });
+    };
 
     // Parse the invite code first (join only) so a typo fails fast, before
     // any network work. Short form (bare endpoint id) is tried first; the
@@ -280,11 +296,20 @@ async fn run(
                 Ok(t) => (Some(t.endpoint_addr().clone()), false),
                 Err(e) => {
                     status(format!("Invalid invite code: {e}"));
+                    problem("the invite code wasn't valid".into());
                     return;
                 }
             },
         },
     };
+
+    // Before anything can fail, so that feedback about a session that never came
+    // about can still be matched.
+    let host_id = target.as_ref().map(|t| t.id);
+    let host_id = host_id.or_else(|| secret.map(|s| iroh::SecretKey::from_bytes(&s).public()));
+    if let Some(id) = host_id {
+        let _ = events.send(NetEvent::SessionCode(link::session_code(id.as_bytes())));
+    }
 
     // Our own invite code: this is a second copy of the app on the same machine,
     // sharing one preferences file and so one identity, and iroh refuses to
@@ -310,6 +335,7 @@ async fn run(
         Err(e) => {
             diag::log(Area::Net, format!("endpoint bind failed: {e}"));
             status(format!("Failed to start networking: {e}"));
+            problem(format!("couldn't start networking: {e}"));
             return;
         }
     };
@@ -376,6 +402,8 @@ async fn publish_invite_code(endpoint: &Endpoint, events: &Sender<NetEvent>) {
     let online = tokio::time::timeout(LAN_FALLBACK_DELAY, endpoint.online()).await.is_ok();
     if !online {
         diag::log(Area::Net, "no relay yet; full ticket only works on this network for now");
+        let what = "no relay server reached yet".to_string();
+        let _ = events.send(NetEvent::Problem { what, dropped: false });
         status("No relay yet — the code below only works on this network. Still trying…".into());
         // Unbounded: it pends forever with no WAN, which is fine — see this
         // function's own doc comment for why that's not a leak.
@@ -453,6 +481,8 @@ async fn accept_loop(endpoint: &Endpoint, outgoing: &mut UnboundedReceiver<Packe
                         Err(e) => {
                             diag::log(Area::Net, format!("peer failed to connect: {e}"));
                             status(format!("Peer failed to connect: {e}"));
+                            let what = format!("the other player couldn't connect: {e}");
+                            let _ = events.send(NetEvent::Problem { what, dropped: false });
                             continue;
                         }
                     },
@@ -533,6 +563,8 @@ async fn run_join(
             }
             Err(e) => {
                 diag::log(Area::Net, format!("dial failed ({e}); retrying after backoff"));
+                let what = format!("couldn't reach the host: {e}");
+                let _ = events.send(NetEvent::Problem { what, dropped: false });
                 // A stale POSITIVE record (the host restarted or moved
                 // networks) is the only thing worth clearing here — negative
                 // answers are never cached in the first place (iroh-dns sets
@@ -587,9 +619,15 @@ async fn relay_session(
     // `TooLarge` on every heartbeat) — otherwise the two states flap the
     // status/log on every send instead of reporting the sustained failure once.
     let mut last_send_err: HashMap<Discriminant<Packet>, String> = HashMap::new();
+    let mut measure = tokio::time::interval_at(tokio::time::Instant::now() + MEASURE_INTERVAL, MEASURE_INTERVAL);
 
     loop {
         tokio::select! {
+            _ = measure.tick() => {
+                if let Some(figures) = figures(conn) {
+                    let _ = events.send(NetEvent::Figures(figures));
+                }
+            }
             datagram = conn.read_datagram() => match datagram {
                 Ok(bytes) => {
                     if let Some(packet) = Packet::decode(&bytes) {
@@ -598,9 +636,8 @@ async fn relay_session(
                         // rides the generic Packet event.
                         let event = match packet {
                             Packet::MetroBeat { bpm, beat_in_bar, beats_per_bar, on } => {
-                                let rtt = conn
-                                    .rtt(iroh::endpoint::PathId::ZERO)
-                                    .unwrap_or_default();
+                                let rtt = current_path(&conn.paths())
+                                    .map_or(Duration::ZERO, |path| path.rtt());
                                 NetEvent::MetroBeat {
                                     bpm,
                                     beat_in_bar,
@@ -622,6 +659,10 @@ async fn relay_session(
                     diag::log(Area::Net, format!("session ended: peer disconnected ({e})"));
                     let _ = events.send(NetEvent::Disconnected);
                     let _ = events.send(NetEvent::Status(format!("Peer disconnected: {e}")));
+                    if !matches!(e, ConnectionError::ApplicationClosed(_)) {
+                        let what = format!("connection lost: {e}");
+                        let _ = events.send(NetEvent::Problem { what, dropped: true });
+                    }
                     crate::wake::gui();
                     return SessionEnd::PeerGone;
                 }
@@ -657,6 +698,8 @@ async fn relay_session(
                                 let _ = events.send(NetEvent::Status(format!(
                                     "Connected, but some data isn't syncing: {kind}"
                                 )));
+                                let what = format!("some data couldn't be sent: {kind}");
+                                let _ = events.send(NetEvent::Problem { what, dropped: false });
                                 last_send_err.insert(disc, kind);
                             }
                         }
@@ -669,6 +712,25 @@ async fn relay_session(
             },
         }
     }
+}
+
+/// The path in use, or the fastest one while it is being changed. Not simply the first:
+/// a session often starts through a relay and goes on directly, and the relay's path
+/// stays open with its much longer delay.
+fn current_path<'a>(paths: &'a PathList<'_>) -> Option<Path<'a>> {
+    paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().min_by_key(|p| p.rtt()))
+}
+
+/// How `conn` is doing on the path it uses now.
+fn figures(conn: &Connection) -> Option<Figures> {
+    let paths = conn.paths();
+    let path = current_path(&paths)?;
+    let sent = conn.stats();
+    Some(Figures {
+        relayed: path.is_relay(),
+        delay: path.rtt(),
+        lost: sent.lost_packets as f32 / sent.udp_tx.datagrams.max(1) as f32,
+    })
 }
 
 /// Resolve only when the UI has dropped its `Peer` (sender side closed),
@@ -713,6 +775,61 @@ mod tests {
         });
         let joiner = join(code, secret);
         wait_for(&joiner, "joiner connect", |ev| matches!(ev, NetEvent::Connected).then_some(()));
+    }
+
+    /// What feedback says about a connection (see `link.rs`).
+    #[test]
+    fn both_sides_know_the_session_and_how_it_is_doing() {
+        let secret = generate_secret();
+        let code_of = |peer: &Peer| {
+            wait_for(peer, "session code", |ev| match ev {
+                NetEvent::SessionCode(code) => Some(code.clone()),
+                _ => None,
+            })
+        };
+        let measured = |peer: &Peer| {
+            wait_for(peer, "figures", |ev| match ev {
+                NetEvent::Figures(figures) => Some(*figures),
+                _ => None,
+            })
+        };
+        let host = host(Some(secret));
+        let code = code_of(&host);
+        let ticket = wait_for(&host, "invite ticket", |ev| match ev {
+            NetEvent::Ticket { full, .. } => Some(full.clone()),
+            _ => None,
+        });
+        assert!(!ticket.contains(&code));
+        let joiner = join(ticket, None);
+        assert_eq!(code_of(&joiner), code);
+        // The short invite code leads to the same one, before anything connects.
+        let id = iroh::SecretKey::from_bytes(&secret).public().to_string();
+        assert_eq!(code_of(&join(id, None)), code);
+
+        let at_joiner = measured(&joiner);
+        if !at_joiner.relayed {
+            // The metronome goes by the delay of the connection in use as well.
+            for _ in 0..5 {
+                host.send(Packet::MetroBeat { bpm: 120, beat_in_bar: 0, beats_per_bar: 4, on: true });
+            }
+            let one_way = wait_for(&joiner, "metronome beat", |ev| match ev {
+                NetEvent::MetroBeat { one_way, .. } => Some(*one_way),
+                _ => None,
+            });
+            assert!(one_way < Duration::from_millis(50), "{one_way:?}, {at_joiner:?}");
+        }
+        for figures in [measured(&host), at_joiner] {
+            assert!(figures.delay > Duration::ZERO && figures.delay < Duration::from_secs(5), "{figures:?}");
+            assert!((0.0..=1.0).contains(&figures.lost), "{figures:?}");
+        }
+        // Leaving isn't a dropped connection.
+        drop(joiner);
+        wait_for(&host, "disconnect", |ev| matches!(ev, NetEvent::Disconnected).then_some(()));
+        let next = host.events.recv_timeout(Duration::from_secs(1));
+        assert!(matches!(next, Ok(NetEvent::Status(_))), "{next:?}");
+        while let Ok(ev) = host.events.recv_timeout(Duration::from_millis(500)) {
+            assert!(!matches!(ev, NetEvent::Problem { dropped: true, .. }), "{ev:?}");
+        }
     }
 
     /// End-to-end over real iroh: host issues a ticket, a second endpoint
