@@ -112,7 +112,11 @@ pedal send-on-change for the established patterns).
   File/Edit and the min/max/close buttons are drawn by us.
 - **`record.rs`** — `Recorder` handle + background writer thread. Writes
   `recordings/session_<unix>/{audio.wav, midi.jsonl, meta.json}`. All disk I/O is
-  off the realtime callbacks.
+  off the realtime callbacks. The synth also hands it a copy of what the app plays.
+- **`app_sound.rs`**: takes the app's own sound back out of a finished recording.
+  Fits the speaker-to-microphone path by least squares on the synth's copy and
+  subtracts the result from `audio.wav` (original kept as `audio_unfiltered.wav`).
+  Runs on its own thread after the session ends; `Recorder::shutdown` waits for it.
 - **`update.rs`** — in-app auto-update via `self_update`. A background thread
   checks GitHub Releases on launch and, if a newer tag exists, downloads the
   portable zip and self-replaces `open-piano.exe`; the UI polls `UpdateState` and
@@ -150,6 +154,7 @@ pedal send-on-change for the established patterns).
   send only).
 - MIDI callback thread: `midir` — cheap (parse + channel send + recorder tee).
 - Recorder writer thread: all file writes.
+- App-sound filter thread (one per finished recording the app was audible in).
 - Net thread (one per host/join session): a current-thread tokio runtime
   driving the iroh endpoint; shuts down when the UI drops its `Peer` handle.
 - Auto-update thread: one-shot GitHub API check + download + self-replace.

@@ -28,6 +28,14 @@
 //! both streams on the same monotonic clock with the audio's per-sample timing
 //! intact, which it does.
 //!
+//! ## The app's own sound
+//!
+//! The synth hands over a copy of everything it plays while a session records.
+//! If it made any sound, a background thread takes that sound back out of
+//! `audio.wav` after the session ends (see [`crate::app_sound`]) and keeps the
+//! original as `audio_unfiltered.wav`. `app_sound` in `meta.json` says what
+//! happened: `none`, `not_heard`, `filtered`, or `not_filtered` (it is in there).
+//!
 //! ## Threading
 //!
 //! [`Recorder`] is a cheap-to-clone handle (all shared state is `Arc`/atomic and
@@ -45,6 +53,8 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::app_sound::{self, AppTrack, Clock, Outcome};
 
 /// Directory (inside [`crate::bundle::user_files_dir`]) under which each session
 /// gets its own `session_<unix-seconds>` subfolder.
@@ -99,6 +109,8 @@ enum RecEvent {
     AudioFormat { sample_rate: u32, channels: u16, device: String },
     /// A buffer of mono samples captured at `at`.
     Audio { samples: Vec<f32>, at: Instant },
+    /// A buffer the app's synth rendered, starting to play at `at`.
+    AppSound { samples: Vec<f32>, sample_rate: u32, at: Instant },
     /// A raw MIDI message captured at `at`.
     Midi { bytes: Vec<u8>, at: Instant },
     /// Finalize the current session (flush + fix WAV header + write meta.json).
@@ -136,6 +148,8 @@ pub struct Recorder {
     /// failed session isn't silently presented as a healthy "Recording" (L18).
     /// Empty = no error.
     error: Arc<Mutex<String>>,
+    /// Finished sessions still having the app's sound removed.
+    filtering: Arc<AtomicUsize>,
     /// Bytes of audio currently queued toward the writer thread but not yet
     /// consumed. Bounds memory when the disk stalls (F26).
     queued_bytes: Arc<AtomicUsize>,
@@ -169,6 +183,7 @@ impl Recorder {
         let error = Arc::new(Mutex::new(String::new()));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let overflowed = Arc::new(AtomicBool::new(false));
+        let filtering = Arc::new(AtomicUsize::new(0));
 
         let join = {
             let midi_events = Arc::clone(&midi_events);
@@ -177,6 +192,7 @@ impl Recorder {
             let error = Arc::clone(&error);
             let queued_bytes = Arc::clone(&queued_bytes);
             let overflowed = Arc::clone(&overflowed);
+            let filtering = Arc::clone(&filtering);
             thread::Builder::new()
                 .name("recorder-writer".into())
                 .spawn(move || {
@@ -188,6 +204,7 @@ impl Recorder {
                         error,
                         queued_bytes,
                         overflowed,
+                        filtering,
                     )
                 })
                 .expect("failed to spawn recorder writer thread")
@@ -203,6 +220,7 @@ impl Recorder {
             sample_rate,
             session_dir,
             error,
+            filtering,
             queued_bytes,
             overflowed,
             writer_join: Arc::new(Mutex::new(Some(join))),
@@ -242,6 +260,11 @@ impl Recorder {
 
     pub fn is_recording(&self) -> bool {
         self.recording.load(Ordering::Relaxed)
+    }
+
+    /// Whether a finished session is still having the app's sound removed.
+    pub fn is_filtering(&self) -> bool {
+        self.filtering.load(Ordering::Relaxed) > 0
     }
 
     pub fn midi_event_count(&self) -> u64 {
@@ -352,6 +375,10 @@ impl Recorder {
     /// has fallen too far behind on a stalled disk; the writer surfaces the
     /// resulting `overflowed` flag as an error (F26).
     pub fn push_audio(&self, samples: Vec<f32>) {
+        self.push_audio_at(samples, Instant::now());
+    }
+
+    fn push_audio_at(&self, samples: Vec<f32>, at: Instant) {
         if !self.is_recording() {
             return;
         }
@@ -361,10 +388,22 @@ impl Recorder {
             return;
         }
         self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
-        let _ = self.tx.send(RecEvent::Audio {
-            samples,
-            at: Instant::now(),
-        });
+        let _ = self.tx.send(RecEvent::Audio { samples, at });
+    }
+
+    /// Push a buffer the synth rendered, whose first sample plays at `at` (called
+    /// from the output callback). Under backpressure it is dropped like microphone
+    /// audio; its timestamps let the filter cope with the hole.
+    pub fn push_app_sound(&self, samples: Vec<f32>, sample_rate: u32, at: Instant) {
+        if !self.is_recording() {
+            return;
+        }
+        let bytes = samples.len() * std::mem::size_of::<f32>();
+        if self.queued_bytes.load(Ordering::Relaxed) + bytes > MAX_QUEUED_AUDIO_BYTES {
+            return;
+        }
+        self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let _ = self.tx.send(RecEvent::AppSound { samples, sample_rate, at });
     }
 
     /// Push a raw MIDI message (called from the MIDI input callback). Velocity
@@ -424,6 +463,13 @@ struct Session {
     /// Arrival time (seconds since `t0`) of the most recent audio buffer, used to
     /// derive an `effective_sample_rate` that captures mic-clock drift (R6).
     last_arrival_s: f64,
+    /// Timelines of the audio in the WAV, each with the sample index it ends at.
+    /// A new one starts after every filled gap.
+    mic_clocks: Vec<(Clock, u64)>,
+    /// What the app played; `None` until it makes a sound.
+    app_track: Option<AppTrack>,
+    /// `app_sound` in `meta.json` (see the module docs).
+    app_sound: &'static str,
     midi_count: u64,
     sample_count: u64,
     /// Last time the session was flushed to disk (WAV header + MIDI log +
@@ -457,7 +503,25 @@ fn writer_loop(
     error: Arc<Mutex<String>>,
     queued_bytes: Arc<AtomicUsize>,
     overflowed: Arc<AtomicBool>,
+    filtering: Arc<AtomicUsize>,
 ) {
+    let release = |samples: &[f32]| {
+        // Release the queue reservation a buffer made, whether or not it ends up
+        // written (F26). Saturating, never wrapping: a stray unbalanced drain must
+        // clamp at 0, not underflow to ~usize::MAX and wedge all future
+        // backpressure checks (R4).
+        let bytes = std::mem::size_of_val(samples);
+        let _ = queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |q| {
+            Some(q.saturating_sub(bytes))
+        });
+    };
+    // Sessions being filtered. Waited for at the end, so quitting right after a
+    // recording doesn't leave the app's sound in it.
+    let mut filters: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut close = |s: Session| {
+        filters.retain(|f| !f.is_finished());
+        filters.extend(finalize(s, &error, &filtering));
+    };
     let set_error = |msg: String| {
         crate::diag::log(crate::diag::Area::Record, msg.clone());
         if let Ok(mut e) = error.lock() {
@@ -472,7 +536,7 @@ fn writer_loop(
                 // A new Begin while one is open shouldn't happen (the supervisor
                 // ends first), but be defensive: finalize the old one.
                 if let Some(s) = session.take() {
-                    finalize(s, &error);
+                    close(s);
                 }
                 match open_session(t0, dir, wall_unix, &error) {
                     Ok(s) => session = Some(s),
@@ -538,18 +602,7 @@ fn writer_loop(
             }
 
             RecEvent::Audio { samples, at } => {
-                // Release the queue reservation this buffer made, whether or not
-                // it ends up written (F26). Saturating, never wrapping: a stray
-                // unbalanced drain must clamp at 0, not underflow to ~usize::MAX
-                // and wedge all future backpressure checks (R4).
-                {
-                    let bytes = samples.len() * std::mem::size_of::<f32>();
-                    let _ = queued_bytes.fetch_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |q| Some(q.saturating_sub(bytes)),
-                    );
-                }
+                release(&samples);
                 let just_overflowed = overflowed.swap(false, Ordering::Relaxed);
                 if just_overflowed {
                     set_error("disk too slow — dropping audio; recording may have gaps".into());
@@ -597,6 +650,10 @@ fn writer_loop(
                                     if ok {
                                         s.sample_count += pad;
                                         s.gap_samples += pad;
+                                        s.mic_clocks.push((
+                                            Clock::new(s.sample_count, s.sample_rate),
+                                            s.sample_count,
+                                        ));
                                         audio_samples.store(s.sample_count, Ordering::Relaxed);
                                     }
                                 }
@@ -632,6 +689,13 @@ fn writer_loop(
                             // `meta.json` never describes audio that isn't there.
                             s.last_arrival_s = arrival;
                             s.sample_count += samples.len() as u64;
+                            if s.mic_clocks.is_empty() {
+                                s.mic_clocks.push((Clock::new(0, s.sample_rate), 0));
+                            }
+                            if let Some((clock, end)) = s.mic_clocks.last_mut() {
+                                clock.observe(s.sample_count, arrival);
+                                *end = s.sample_count;
+                            }
                             audio_samples.store(s.sample_count, Ordering::Relaxed);
                         } else {
                             set_error("audio write failed (disk full?); stopping capture".into());
@@ -654,6 +718,22 @@ fn writer_loop(
                 }
             }
 
+            RecEvent::AppSound { samples, sample_rate, at } => {
+                release(&samples);
+                if let Some(s) = session.as_mut() {
+                    if s.app_track.is_none() && samples.iter().any(|&v| v != 0.0) {
+                        s.app_sound = "not_filtered"; // until it has been
+                        match AppTrack::create(&s.dir) {
+                            Ok(track) => s.app_track = Some(track),
+                            Err(e) => set_error(format!("can't keep track of the app's sound: {e}")),
+                        }
+                    }
+                    if let Some(track) = s.app_track.as_mut() {
+                        track.push(&samples, sample_rate, secs_since(s.t0, at));
+                    }
+                }
+            }
+
             RecEvent::Midi { bytes, at } => {
                 if let Some(s) = session.as_mut() {
                     let t = secs_since(s.t0, at);
@@ -670,13 +750,13 @@ fn writer_loop(
 
             RecEvent::End => {
                 if let Some(s) = session.take() {
-                    finalize(s, &error);
+                    close(s);
                 }
             }
 
             RecEvent::Shutdown => {
                 if let Some(s) = session.take() {
-                    finalize(s, &error);
+                    close(s);
                 }
                 break; // orderly app exit: let the writer thread be joined
             }
@@ -685,7 +765,10 @@ fn writer_loop(
 
     // Channel closed (all handles dropped): finalize anything still open.
     if let Some(s) = session.take() {
-        finalize(s, &error);
+        close(s);
+    }
+    for filter in filters {
+        let _ = filter.join();
     }
 }
 
@@ -714,6 +797,9 @@ fn open_session(
         gap_pending: false,
         gap_samples: 0,
         last_arrival_s: 0.0,
+        mic_clocks: Vec::new(),
+        app_track: None,
+        app_sound: "none",
         midi_count: 0,
         sample_count: 0,
         last_maintenance: Instant::now(),
@@ -751,13 +837,14 @@ fn write_meta(s: &Session, error: &Arc<Mutex<String>>) {
     // Hand-written JSON keeps the dependency surface tiny; the fields are simple
     // scalars/strings so there's nothing to escape beyond the device name.
     let meta = format!(
-        "{{\n  \"sample_rate\": {sr},\n  \"effective_sample_rate\": {eff},\n  \"channels\": {ch},\n  \"audio_start_s\": {astart},\n  \"audio_duration_s\": {dur},\n  \"gap_samples\": {gap},\n  \"midi_events\": {midi},\n  \"audio_samples\": {samp},\n  \"wall_clock_unix\": {wall},\n  \"device\": \"{dev}\",\n  \"clock\": \"audio.wav sample i is at time audio_start_s + i/sample_rate on the same clock as midi.jsonl 't'; prefer effective_sample_rate for drift; gap_samples of that total are inserted silence filling capture drops\"\n}}\n",
+        "{{\n  \"sample_rate\": {sr},\n  \"effective_sample_rate\": {eff},\n  \"channels\": {ch},\n  \"audio_start_s\": {astart},\n  \"audio_duration_s\": {dur},\n  \"gap_samples\": {gap},\n  \"app_sound\": \"{app}\",\n  \"midi_events\": {midi},\n  \"audio_samples\": {samp},\n  \"wall_clock_unix\": {wall},\n  \"device\": \"{dev}\",\n  \"clock\": \"audio.wav sample i is at time audio_start_s + i/sample_rate on the same clock as midi.jsonl 't'; prefer effective_sample_rate for drift; gap_samples of that total are inserted silence filling capture drops\"\n}}\n",
         sr = s.sample_rate,
         eff = effective_rate,
         ch = s.channels,
         astart = audio_start,
         dur = duration,
         gap = s.gap_samples,
+        app = s.app_sound,
         midi = s.midi_count,
         samp = s.sample_count,
         wall = s.wall_unix,
@@ -783,8 +870,13 @@ fn maintain(s: &mut Session, error: &Arc<Mutex<String>>) {
     s.last_maintenance = Instant::now();
 }
 
-/// Flush + close everything and write the final `meta.json`.
-fn finalize(mut s: Session, error: &Arc<Mutex<String>>) {
+/// Flush + close everything and write the final `meta.json`. If the app made any
+/// sound, also start taking it out of the audio, and return that thread.
+fn finalize(
+    mut s: Session,
+    error: &Arc<Mutex<String>>,
+    filtering: &Arc<AtomicUsize>,
+) -> Option<thread::JoinHandle<()>> {
     let _ = s.midi_log.flush();
     if let Some(w) = s.wav.take() {
         if let Err(e) = w.finalize() {
@@ -803,6 +895,42 @@ fn finalize(mut s: Session, error: &Arc<Mutex<String>>) {
         crate::diag::Area::Record,
         format!("session saved: {} ({} MIDI events, {:.1}s audio)", s.dir.display(), s.midi_count, duration),
     );
+
+    let track = s.app_track.take()?;
+    if s.sample_count == 0 {
+        return None;
+    }
+    let error = Arc::clone(error);
+    let busy = Arc::clone(filtering);
+    busy.fetch_add(1, Ordering::Relaxed);
+    let spawned = thread::Builder::new().name("app-sound-filter".into()).spawn(move || {
+        let started = Instant::now();
+        match app_sound::remove(&s.dir, &s.mic_clocks, track) {
+            Ok(outcome) => {
+                s.app_sound = match outcome {
+                    Outcome::NotHeard => "not_heard",
+                    Outcome::Filtered => "filtered",
+                };
+                write_meta(&s, &error);
+                crate::diag::log(
+                    crate::diag::Area::Record,
+                    format!("app sound {} ({:.1}s)", s.app_sound, started.elapsed().as_secs_f32()),
+                );
+            }
+            Err(e) => report_error(
+                &error,
+                format!("couldn't remove the app's own sound from the last recording: {e}"),
+            ),
+        }
+        busy.fetch_sub(1, Ordering::Relaxed);
+    });
+    match spawned {
+        Ok(filter) => Some(filter),
+        Err(_) => {
+            filtering.fetch_sub(1, Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 /// Format one raw MIDI message as a JSON object line, or `None` for messages we
@@ -866,10 +994,40 @@ mod tests {
         let dir = PathBuf::from(r.session_dir());
         r.end();
         r.shutdown();
-        let wav = hound::WavReader::open(dir.join("audio.wav")).unwrap();
-        let samples = wav.into_samples::<f32>().map(Result::unwrap).collect();
+        let samples = wav_samples(&dir.join("audio.wav"));
         let _ = fs::remove_dir_all(&dir);
         (samples, r.error())
+    }
+
+    fn wav_samples(path: &std::path::Path) -> Vec<f32> {
+        let wav = hound::WavReader::open(path).unwrap();
+        wav.into_samples::<f32>().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn a_session_with_app_sound_is_filtered_before_shutdown_returns() {
+        const RATE: u32 = 8_000;
+        let notes: Vec<_> = (0..16).map(|k| (k as f64 * 0.5, 0.4, 50 + k * 2)).collect();
+        let played = crate::synth::render(RATE as f32, 9.0, &notes, crate::synth::Channel::Peer);
+        let heard: Vec<f32> = played.iter().map(|s| s * 0.5).collect();
+        let r = Recorder::new();
+        r.begin();
+        let start = Instant::now();
+        r.audio_format(RATE, 1, "A".into());
+        r.push_app_sound(played, RATE, start);
+        r.push_audio_at(heard.clone(), start + Duration::from_secs(9));
+        let dir = PathBuf::from(r.session_dir());
+        r.end();
+        r.shutdown();
+        assert!(!r.is_filtering());
+        assert_eq!(r.error(), "");
+        assert_eq!(wav_samples(&dir.join("audio_unfiltered.wav")), heard);
+        let left = wav_samples(&dir.join("audio.wav"));
+        let power = |v: &[f32]| v.iter().map(|s| s * s).sum::<f32>();
+        assert!(power(&left) < power(&heard) / 50.0, "{} {}", power(&left), power(&heard));
+        assert!(fs::read_to_string(dir.join("meta.json")).unwrap().contains(r#""app_sound": "filtered""#));
+        assert!(!dir.join("app_sound.tmp").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

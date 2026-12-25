@@ -14,6 +14,7 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_sound;
 mod audio;
 mod bundle;
 mod diag;
@@ -567,9 +568,6 @@ struct PianoApp {
     // "peer" = notes the remote player sends.
     screen_volume: f32,
     screen_muted: bool,
-    // Every synth channel is held at zero because a recording is armed (see
-    // `sync_synth_to_recording`).
-    synth_silenced: bool,
     peer_volume: f32,
     peer_muted: bool,
     threshold: f32,
@@ -934,12 +932,12 @@ impl PianoApp {
             .then(|| prefs.last_file_path.clone())
             .flatten();
         let keyboard_height_frac = prefs.keyboard_height_frac;
+        let synth = synth::Synth::start(input.recorder.clone());
         let mut app = Self {
             input,
-            synth: synth::Synth::start(),
+            synth,
             screen_volume: 1.0,
             screen_muted: false,
-            synth_silenced: false,
             peer_volume: 1.0,
             peer_muted: false,
             threshold: prefs.threshold,
@@ -1548,10 +1546,10 @@ impl PianoApp {
             rec.set_armed(!armed);
         }
 
-        if armed {
-            ui.weak("(app sound off)").on_hover_text(
-                "The score, metronome and peer stay silent while recording, so the \
-                 microphone only picks up your piano",
+        if rec.is_filtering() {
+            ui.weak("removing the app's own sound…").on_hover_text(
+                "What the score, metronome and peer played during the last recording \
+                 is being taken out of its audio",
             );
         }
         if recording {
@@ -2690,11 +2688,6 @@ impl PianoApp {
 
     /// Route a note transition to the built-in synth on a given channel (so the
     /// screen and peer sources can be muted/leveled independently).
-    ///
-    /// While recording, suppress note-*ons*: the local mic is capturing, and
-    /// synth output bleeding through the speakers would contaminate the training
-    /// audio with tones that have no MIDI label. Note-offs always pass through so
-    /// nothing started before arming gets stuck sounding.
     fn play_synth(&mut self, msg: NoteMsg, channel: synth::Channel) {
         // Guard the note byte before it reaches the synth: peer datagrams are
         // untrusted, and an out-of-range note (e.g. `[0x90, 200, ..]`) would
@@ -2708,41 +2701,16 @@ impl PianoApp {
             NoteMsg::On(n, _) => {
                 // Velocity is deliberately unused here: the built-in synth
                 // has no per-voice level control (out of scope for now).
-                if !self.input.recorder.is_armed() {
-                    self.synth_note_on(n, channel);
-                }
+                self.synth_note_on(n, channel);
             }
             NoteMsg::Off(n) => self.synth_note_off(n, channel),
         }
     }
 
-    /// Silence the app while recording and restore it afterwards. `play_synth`
-    /// already holds back screen and peer notes, but a loaded score and the
-    /// metronome drive the synth themselves, and anything coming out of the
-    /// speakers ends up in the training audio without a label.
-    fn sync_synth_to_recording(&mut self) {
-        let armed = self.input.recorder.is_armed();
-        if armed != self.synth_silenced {
-            self.synth_silenced = armed;
-            self.apply_synth_gains();
-        }
-    }
-
     /// Push the current screen/peer volume + mute state down to the synth as
-    /// per-channel gains (muted → 0, and all of them 0 while recording). Called
-    /// once on startup and whenever a slider, mute toggle, or recording changes.
+    /// per-channel gains (muted → 0). Called once on startup and whenever a slider
+    /// or mute toggle changes.
     fn apply_synth_gains(&self) {
-        if self.synth_silenced {
-            for channel in [
-                synth::Channel::Local,
-                synth::Channel::Peer,
-                synth::Channel::Playback,
-                synth::Channel::Metronome,
-            ] {
-                self.synth.set_gain(channel, 0.0);
-            }
-            return;
-        }
         let screen = if self.screen_muted { 0.0 } else { self.screen_volume };
         let peer = if self.peer_muted { 0.0 } else { self.peer_volume };
         let playback = if self.playback_muted { 0.0 } else { self.playback_volume };
@@ -4662,7 +4630,6 @@ impl eframe::App for PianoApp {
         self.pump_input();
         self.pump_network();
         self.sync_synth_to_source();
-        self.sync_synth_to_recording();
         self.drive_metronome();
         self.roll.tick(Instant::now());
         self.flush_prefs_save();
@@ -4727,7 +4694,8 @@ impl eframe::App for PianoApp {
         #[cfg(target_os = "macos")]
         {
             let unsaved = self.roll.has_unsaved() && !self.allow_close;
-            mac_quit::hold(unsaved || self.input.recorder.is_recording());
+            let rec = &self.input.recorder;
+            mac_quit::hold(unsaved || rec.is_recording() || rec.is_filtering());
             if mac_quit::take_request() {
                 self.request_close(ctx);
             }

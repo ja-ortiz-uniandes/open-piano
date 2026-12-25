@@ -276,7 +276,11 @@ With a MIDI piano connected, click **Record**. Play. Click again to stop. Each
 session lands in `recordings/session_<unixtime>/` as `audio.wav` + `midi.jsonl` +
 `meta.json`. (The `recordings` and `rolls` folders are created where the app was
 started from, or in `Music/open-piano` in your home folder if it can't write
-there, which is the case when it's opened from Finder on a Mac.) Then verify alignment:
+there, which is the case when it's opened from Finder on a Mac.) You can let the
+app play along (a score, the metronome, a peer): it knows what it played and takes
+that back out of `audio.wav` after you stop, keeping the original as
+`audio_unfiltered.wav`. A faint trace can remain, so headphones still give the
+cleanest recording. Then verify alignment:
 
 ```powershell
 pip install numpy scipy matplotlib

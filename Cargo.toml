@@ -27,6 +27,9 @@ libloading = "0.9"
 # WAV writing for the training-data capture harness (see record.rs). Pure-Rust,
 # no system deps; writes float32 mono WAV at the mic's native sample rate.
 hound = "3"
+# Fourier transforms for taking the app's own sound out of a recording (see
+# app_sound.rs). Pure-Rust.
+rustfft = "6"
 # In-app auto-update against GitHub Releases (see update.rs). Checks the Releases
 # API on launch and, if a newer `vX.Y.Z` exists, downloads the matching portable
 # archive and self-replaces the running exe. `rustls` (not self_update's default

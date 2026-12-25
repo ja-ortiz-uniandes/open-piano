@@ -19,12 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 
 use crate::audio::SharedF32;
+use crate::record::Recorder;
 
 /// Maximum simultaneous notes. A two-hand chord plus the peer is well under this;
 /// extra note-ons steal the quietest voice.
@@ -371,7 +372,8 @@ impl Synth {
     /// Open the default output device and start the audio thread. On failure
     /// (no output device, unsupported format) it logs and returns a handle whose
     /// `note_on`/`note_off` are silently no-ops — the app still runs, just mute.
-    pub fn start() -> Synth {
+    /// While `recorder` is recording, it gets a copy of everything played.
+    pub fn start(recorder: Recorder) -> Synth {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
@@ -381,7 +383,7 @@ impl Synth {
         let join = thread::Builder::new()
             .name("synth-output".into())
             .spawn(move || {
-                if let Err(e) = output_loop(cmd_rx, gains_for_thread, stop_for_thread) {
+                if let Err(e) = output_loop(cmd_rx, gains_for_thread, recorder, stop_for_thread) {
                     crate::diag::log(crate::diag::Area::Audio, format!("synth disabled: {e}"));
                 }
             })
@@ -466,6 +468,7 @@ fn full_gains() -> Gains {
 fn output_loop(
     cmd_rx: Receiver<Cmd>,
     gains: Gains,
+    recorder: Recorder,
     stop: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cmd_rx = Arc::new(Mutex::new(cmd_rx));
@@ -473,7 +476,7 @@ fn output_loop(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        match run_output_stream(&cmd_rx, &gains, &stop) {
+        match run_output_stream(&cmd_rx, &gains, &recorder, &stop) {
             // Clean stop.
             Ok(()) => return Ok(()),
             // Unsupported format never gets better on retry — give up (mute).
@@ -507,6 +510,7 @@ enum OutputError {
 fn run_output_stream(
     cmd_rx: &Arc<Mutex<Receiver<Cmd>>>,
     gains: &Gains,
+    recorder: &Recorder,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), OutputError> {
     // WASAPI on Windows; default host elsewhere (keeps it compiling on dev macs).
@@ -529,6 +533,7 @@ fn run_output_stream(
 
     let mut state = SynthState::new(sample_rate, gains);
     let gains = gains.clone();
+    let recorder = recorder.clone();
     let env = EnvParams::new(sample_rate);
     // Failure flag set by the cpal error callback and observed by the park loop
     // below, so a mid-session device error triggers a rebuild (R16).
@@ -547,7 +552,8 @@ fn run_output_stream(
     // is fine) and `try_lock`ed to stay off the realtime lock (see `output_loop`).
     let rx = Arc::clone(cmd_rx);
     macro_rules! fill {
-        ($data:expr, $channels:expr, $write:expr) => {{
+        ($data:expr, $info:expr, $channels:expr, $write:expr) => {{
+            let called = Instant::now();
             if let Ok(rxg) = rx.try_lock() {
                 while let Ok(cmd) = rxg.try_recv() {
                     match cmd {
@@ -560,11 +566,21 @@ fn run_output_stream(
                 }
             }
             state.gain_target = gains.each_ref().map(SharedF32::get);
+            let recording = recorder.is_recording();
+            let mut copy = Vec::with_capacity(if recording { $data.len() / $channels } else { 0 });
             for frame in $data.chunks_mut($channels) {
                 let s = state.next_sample(&env);
+                if recording {
+                    copy.push(s);
+                }
                 for slot in frame.iter_mut() {
                     *slot = $write(s);
                 }
+            }
+            if recording {
+                let stamp = $info.timestamp();
+                let ahead = stamp.playback.duration_since(&stamp.callback).unwrap_or_default();
+                recorder.push_app_sound(copy, sample_rate as u32, called + ahead);
             }
         }};
     }
@@ -572,20 +588,20 @@ fn run_output_stream(
     let build = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
             &cfg,
-            move |data: &mut [f32], _| fill!(data, channels, |s: f32| s),
+            move |data: &mut [f32], info: &cpal::OutputCallbackInfo| fill!(data, info, channels, |s: f32| s),
             err_fn,
             None,
         ),
         SampleFormat::I16 => device.build_output_stream(
             &cfg,
-            move |data: &mut [i16], _| fill!(data, channels, |s: f32| (s * i16::MAX as f32) as i16),
+            move |data: &mut [i16], info: &cpal::OutputCallbackInfo| fill!(data, info, channels, |s: f32| (s * i16::MAX as f32) as i16),
             err_fn,
             None,
         ),
         SampleFormat::U16 => device.build_output_stream(
             &cfg,
-            move |data: &mut [u16], _| {
-                fill!(data, channels, |s: f32| {
+            move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                fill!(data, info, channels, |s: f32| {
                     ((s * 0.5 + 0.5) * u16::MAX as f32) as u16
                 })
             },
@@ -608,6 +624,32 @@ fn run_output_stream(
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+/// What the synth plays for `notes` (start, length, note), for tests.
+#[cfg(test)]
+pub fn render(sample_rate: f32, secs: f64, notes: &[(f64, f64, u8)], channel: Channel) -> Vec<f32> {
+    let mut state = SynthState::new(sample_rate, &full_gains());
+    let env = EnvParams::new(sample_rate);
+    let at = |t: f64| (t * sample_rate as f64) as usize;
+    let mut events: Vec<(usize, bool, u8)> = notes
+        .iter()
+        .flat_map(|&(start, length, note)| [(at(start), true, note), (at(start + length), false, note)])
+        .collect();
+    events.sort_unstable();
+    let mut events = events.into_iter().peekable();
+    (0..at(secs))
+        .map(|i| {
+            while let Some((_, on, note)) = events.next_if(|e| e.0 <= i) {
+                if on {
+                    state.note_on(note, channel);
+                } else {
+                    state.note_off(note, channel);
+                }
+            }
+            state.next_sample(&env)
+        })
+        .collect()
 }
 
 #[cfg(test)]
