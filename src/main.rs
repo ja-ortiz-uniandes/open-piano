@@ -18,6 +18,7 @@ mod app_sound;
 mod audio;
 mod bundle;
 mod diag;
+mod feedback;
 mod inference;
 mod input;
 #[cfg(target_os = "macos")]
@@ -790,6 +791,8 @@ struct PianoApp {
 
     // Whether the About window is open (toggled from the status bar).
     show_about: bool,
+    // The Help > Send feedback window.
+    feedback: feedback::Feedback,
 
     // --- crash diagnostics (see diag.rs) ---
     // Set at startup when the *previous* run of this app never got to clean up
@@ -1034,6 +1037,7 @@ impl PianoApp {
             // state each frame (see `update_controls`).
             updater: update::start(),
             show_about: false,
+            feedback: feedback::Feedback::new(),
             last_unclean: last_run.unclean,
             show_crash_report: false,
             crash_report_source: (diag::log_path(), 0),
@@ -1080,6 +1084,7 @@ impl PianoApp {
         // Startup reopen (opt-in): reload the last-opened score. A moved/deleted
         // file falls through to `load_score_path`'s non-panicking "open failed"
         // status — startup never blocks on a stale path.
+        feedback::send_waiting();
         if app.prefs.send_reports {
             if let Some(run) = &app.last_unclean {
                 let log = diag::read_session(&run.log_file, run.log_offset);
@@ -3675,6 +3680,15 @@ impl PianoApp {
     fn help_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Help", |ui| {
             if ui
+                .button("Send feedback…")
+                .on_hover_text("Tell the developer what is wrong or could be better")
+                .clicked()
+            {
+                ui.close_menu();
+                self.feedback.open();
+            }
+            ui.separator();
+            if ui
                 .button("View diagnostics log…")
                 .on_hover_text("Recent breadcrumbs, panics, and native crashes, in one place")
                 .clicked()
@@ -4343,6 +4357,91 @@ impl PianoApp {
         changed
     }
 
+    /// The texts and buttons at the left of the status bar.
+    fn status_line(&mut self, ui: &mut egui::Ui) {
+        let lc = self.local_color;
+        let rc = self.remote_color;
+        ui.colored_label(egui::Color32::from_rgb(lc[0], lc[1], lc[2]), "■");
+        ui.label(format!("{} (you)", self.local_name));
+        ui.colored_label(egui::Color32::from_rgb(rc[0], rc[1], rc[2]), "■");
+        ui.label(format!("{} (peer)", self.remote_name));
+        ui.separator();
+        let (device, model) = {
+            // Recover the guard if a backend thread panicked while
+            // holding it, rather than cascading that panic into the
+            // GUI thread every frame (L5).
+            let s = self
+                .input
+                .status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (s.device.clone(), s.model.clone())
+        };
+        ui.label(device);
+        ui.separator();
+        ui.label(model);
+        ui.separator();
+        ui.label(&self.net_status);
+        // The settings show this too, when they're open.
+        if self.config_collapsed && self.input.source() == Source::Microphone {
+            ui.separator();
+            self.mic_warning(ui);
+        }
+        // Previous run never got to clean up after itself (crash,
+        // hang, Task-Manager kill) — see diag.rs. Dismissible, and
+        // never a modal: the app must stay playable regardless.
+        if let Some((version, pid, session)) = self
+            .last_unclean
+            .as_ref()
+            .map(|u| (u.version.clone(), u.pid, (u.log_file.clone(), u.log_offset)))
+        {
+            ui.separator();
+            ui.colored_label(egui::Color32::from_rgb(210, 100, 60), "⚠ previous run ended unexpectedly")
+                .on_hover_text(format!("v{version} (pid {pid}) didn't exit normally last time"));
+            if ui.small_button("View log").clicked() {
+                self.open_crash_report(Some(session));
+            }
+            // Plain ASCII, not "✕": that glyph is missing from
+            // egui's default font on this setup and renders as a
+            // tofu box (see `window_button`'s doc comment for the
+            // established pattern — painted glyphs for the title
+            // bar, plain ASCII here since a small text button
+            // can't paint its own icon).
+            if ui.small_button("X").on_hover_text("Dismiss").clicked() {
+                self.last_unclean = None;
+            }
+        }
+        // Pending section break: the roll clock paused past the
+        // break threshold, so the next note starts a new section.
+        // Same chip affordance as the title bar's "● unsaved".
+        if self.roll.is_paused() && !self.roll.is_empty() {
+            ui.separator();
+            ui.colored_label(
+                egui::Color32::from_rgb(210, 170, 60),
+                "● section break on next keypress",
+            )
+            .on_hover_text(
+                "The roll has been idle past the section-break \
+                 threshold; the next note starts a new section \
+                 (Preferences ▸ Roll behavior)",
+            );
+        }
+        // While the history roll is scrolled back (or easing home), an
+        // instant way out: a deliberate click deserves an immediate
+        // snap, unlike the idle timer's gentle ease.
+        if self.scrollback.is_some() {
+            ui.separator();
+            if ui
+                .small_button("⏵ Live")
+                .on_hover_text("Jump back to the live edge")
+                .clicked()
+            {
+                self.scrollback = None;
+                self.scrollback_idle_since = None;
+            }
+        }
+    }
+
     /// The About window: running version, update status, and project links.
     /// Opened from the version chip in the status bar; the titlebar ✕ (wired
     /// through `.open()`) closes it.
@@ -4422,6 +4521,19 @@ impl PianoApp {
                     ui.monospace(&text);
                 });
             });
+    }
+
+    fn feedback_window(&mut self, ctx: &egui::Context) {
+        let chosen = match self.prefs.performance {
+            performance::Mode::Auto => "automatic",
+            _ => "chosen",
+        };
+        let input = match self.input.source() {
+            Source::Midi => "MIDI piano",
+            Source::Microphone => "microphone",
+        };
+        self.feedback.show(ctx, &format!("{} ({chosen}), {input}", self.performance().label()));
+        self.feedback.tidy();
     }
 
     /// Report what broke since the last frame, if the player allows it.
@@ -5126,97 +5238,26 @@ impl eframe::App for PianoApp {
         if !self.compact_mode {
             egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
                 ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    let lc = self.local_color;
-                    let rc = self.remote_color;
-                    ui.colored_label(egui::Color32::from_rgb(lc[0], lc[1], lc[2]), "■");
-                    ui.label(format!("{} (you)", self.local_name));
-                    ui.colored_label(egui::Color32::from_rgb(rc[0], rc[1], rc[2]), "■");
-                    ui.label(format!("{} (peer)", self.remote_name));
-                    ui.separator();
-                    let (device, model) = {
-                        // Recover the guard if a backend thread panicked while
-                        // holding it, rather than cascading that panic into the
-                        // GUI thread every frame (L5).
-                        let s = self
-                            .input
-                            .status
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        (s.device.clone(), s.model.clone())
-                    };
-                    ui.label(device);
-                    ui.separator();
-                    ui.label(model);
-                    ui.separator();
-                    ui.label(&self.net_status);
-                    // The settings show this too, when they're open.
-                    if self.config_collapsed && self.input.source() == Source::Microphone {
-                        ui.separator();
-                        self.mic_warning(ui);
-                    }
-                    // Previous run never got to clean up after itself (crash,
-                    // hang, Task-Manager kill) — see diag.rs. Dismissible, and
-                    // never a modal: the app must stay playable regardless.
-                    if let Some((version, pid, session)) = self
-                        .last_unclean
-                        .as_ref()
-                        .map(|u| (u.version.clone(), u.pid, (u.log_file.clone(), u.log_offset)))
+                // The right side first, so that a long status can't push it off the window.
+                let row = egui::Layout::right_to_left(egui::Align::Center);
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), row, |ui| {
+                    if ui
+                        .small_button("Feedback")
+                        .on_hover_text("Tell the developer what is wrong or could be better")
+                        .clicked()
                     {
-                        ui.separator();
-                        ui.colored_label(egui::Color32::from_rgb(210, 100, 60), "⚠ previous run ended unexpectedly")
-                            .on_hover_text(format!("v{version} (pid {pid}) didn't exit normally last time"));
-                        if ui.small_button("View log").clicked() {
-                            self.open_crash_report(Some(session));
-                        }
-                        // Plain ASCII, not "✕": that glyph is missing from
-                        // egui's default font on this setup and renders as a
-                        // tofu box (see `window_button`'s doc comment for the
-                        // established pattern — painted glyphs for the title
-                        // bar, plain ASCII here since a small text button
-                        // can't paint its own icon).
-                        if ui.small_button("X").on_hover_text("Dismiss").clicked() {
-                            self.last_unclean = None;
-                        }
+                        self.feedback.open();
                     }
-                    // Pending section break: the roll clock paused past the
-                    // break threshold, so the next note starts a new section.
-                    // Same chip affordance as the title bar's "● unsaved".
-                    if self.roll.is_paused() && !self.roll.is_empty() {
-                        ui.separator();
-                        ui.colored_label(
-                            egui::Color32::from_rgb(210, 170, 60),
-                            "● section break on next keypress",
-                        )
-                        .on_hover_text(
-                            "The roll has been idle past the section-break \
-                             threshold; the next note starts a new section \
-                             (Preferences ▸ Roll behavior)",
-                        );
+                    if ui
+                        .small_button(format!("v{VERSION}"))
+                        .on_hover_text("About open-piano")
+                        .clicked()
+                    {
+                        self.show_about = true;
                     }
-                    // While the history roll is scrolled back (or easing home), an
-                    // instant way out: a deliberate click deserves an immediate
-                    // snap, unlike the idle timer's gentle ease.
-                    if self.scrollback.is_some() {
-                        ui.separator();
-                        if ui
-                            .small_button("⏵ Live")
-                            .on_hover_text("Jump back to the live edge")
-                            .clicked()
-                        {
-                            self.scrollback = None;
-                            self.scrollback_idle_since = None;
-                        }
-                    }
-                    // Version chip pinned to the right edge; opens the About window.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button(format!("v{VERSION}"))
-                            .on_hover_text("About open-piano")
-                            .clicked()
-                        {
-                            self.show_about = true;
-                        }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        self.status_line(ui);
                     });
                 });
                 ui.add_space(2.0);
@@ -5226,6 +5267,7 @@ impl eframe::App for PianoApp {
         self.about_window(ctx);
         self.crash_report_window(ctx);
         self.reports_notice(ctx);
+        self.feedback_window(ctx);
         self.preferences_window(ctx);
         self.unsaved_dialog(ctx);
         self.refine_range_window(ctx);
@@ -6718,6 +6760,7 @@ mod tests {
         for (file, source) in [
             ("main.rs", include_str!("main.rs")),
             ("performance.rs", include_str!("performance.rs")),
+            ("feedback.rs", include_str!("feedback.rs")),
             ("input.rs", include_str!("input.rs")),
             ("audio.rs", include_str!("audio.rs")),
             ("inference.rs", include_str!("inference.rs")),

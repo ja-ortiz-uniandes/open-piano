@@ -76,6 +76,10 @@ Working today:
   itself when you plug in or unplug; **Edit ▸ Preferences ▸ Performance** lets you
   pick one for good. MIDI notes light up right away either way.
   (`src/performance.rs`)
+- **Send feedback.** **Help ▸ Send feedback**, or the small button at the bottom right,
+  sends the developer a message in your own words. You choose whether system info, the
+  technical log and a screenshot of the app go along, and see the screenshot first.
+  Without a connection it is sent the next time you open the app. (`src/feedback.rs`)
 - **Custom window chrome.** The app draws its own title bar — File/Edit menus on
   the left, minimize/maximize/close on the right — so the menus are always the
   topmost row, with window drag, double-click-to-maximize, and edge resizing.

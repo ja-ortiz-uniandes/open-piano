@@ -146,7 +146,11 @@ pedal send-on-change for the established patterns).
   answered, and `redact` takes personal details out first: when you log something new
   that could identify a player (a path, a name, an address), extend it and its test.
   The receiving end is `report-server/` (Cloudflare Worker, deployed by hand). A
-  development build only sends with `OPEN_PIANO_REPORT_URL` set.
+  development build only sends with `OPEN_PIANO_REPORT_URL` set to the address of a
+  service, for example `http://localhost:8787` for `npx wrangler dev`.
+- **`feedback.rs`**: Help ▸ Send feedback. Same service, but sent because the player
+  pressed Send, so it doesn't depend on the notice. Whatever goes along must be visible
+  in the window and optional.
 - **`mac_quit.rs`** (macOS only): makes Cmd+Q / Quit ask about an unsaved roll.
   Quit bypasses the window's close request, so this adds the missing
   `applicationShouldTerminate:` to winit's app delegate.
@@ -172,7 +176,7 @@ pedal send-on-change for the established patterns).
 - App-sound filter thread (one per finished recording the app was audible in).
 - Net thread (one per host/join session): a current-thread tokio runtime
   driving the iroh endpoint; shuts down when the UI drops its `Peer` handle.
-- Problem-report thread: one-shot, sends what is waiting.
+- Problem-report thread and feedback thread: one-shot, send what is waiting.
 - Power thread: checks every 5 s whether the device runs on its battery.
 - Auto-update thread: one-shot GitHub API check + download + self-replace.
 

@@ -24,7 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::diag::{self, Area};
 
-const URL: &str = "https://open-piano-reports.metric-glance.workers.dev/report";
+/// The service that receives reports, and feedback (see `feedback.rs`).
+const SERVICE: &str = "https://open-piano-reports.metric-glance.workers.dev";
 /// Reports waiting to be sent. More than this and something is wrong in a way the
 /// first ones already show.
 const MAX_QUEUED: usize = 5;
@@ -68,11 +69,21 @@ impl Report {
         Report {
             kind: kind.to_string(),
             version: version.to_string(),
-            system: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+            system: system(),
             signature: signature.replace(['\r', '\n'], " ").chars().take(150).collect(),
             log: redact(&shorten(log), &user),
         }
     }
+}
+
+/// The type of system, for example `macos aarch64`.
+pub fn system() -> String {
+    format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// `log` as it may leave this computer: not too long, and without personal details.
+pub fn log_to_send(log: &str) -> String {
+    redact(&shorten(log), &Personal::of_this_user())
 }
 
 /// What ended the session with this log: kind and signature.
@@ -203,10 +214,15 @@ fn queued(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Whether this build sends anything. A development build crashes for its developer,
+/// who is right there, so it only does with a service of its own.
+pub fn can_send() -> bool {
+    !cfg!(debug_assertions) || std::env::var_os("OPEN_PIANO_REPORT_URL").is_some()
+}
+
 /// Keep `report` until it can be sent. Skips one that is already waiting.
 pub fn queue(report: &Report) {
-    // A development build crashes for its developer, who is right there.
-    if cfg!(debug_assertions) && std::env::var_os("OPEN_PIANO_REPORT_URL").is_none() {
+    if !can_send() {
         return;
     }
     queue_in(&queue_dir(), report);
@@ -257,8 +273,7 @@ pub fn send_queued() {
                 }
                 Err(e) => {
                     diag::log(Area::Report, format!("couldn't send a problem report: {e}"));
-                    // Refused as it is: trying again won't help.
-                    if e.status().is_some_and(|s| s.is_client_error() && s.as_u16() != 429) {
+                    if is_refused(&e) {
                         let _ = fs::remove_file(&path);
                         continue;
                     }
@@ -273,21 +288,33 @@ pub fn send_queued() {
 }
 
 fn send(report: &Report) -> reqwest::Result<()> {
+    post("/report", "application/json", serde_json::to_vec(report).unwrap_or_default())
+}
+
+/// Send `body` to the service. Blocks.
+pub fn post(path: &str, content_type: &str, body: Vec<u8>) -> reqwest::Result<()> {
     // Lets a development build talk to a local copy of the service.
     #[cfg(debug_assertions)]
-    let url = std::env::var("OPEN_PIANO_REPORT_URL").unwrap_or_else(|_| URL.to_string());
+    let service = std::env::var("OPEN_PIANO_REPORT_URL").unwrap_or_else(|_| SERVICE.to_string());
     #[cfg(not(debug_assertions))]
-    let url = URL;
+    let service = SERVICE;
     reqwest::blocking::Client::builder()
         .user_agent(concat!("open-piano/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()?
-        .post(url)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_string(report).unwrap_or_default())
+        .post(format!("{service}{path}"))
+        .header(http::header::CONTENT_TYPE, content_type)
+        .body(body)
         .send()?
         .error_for_status()?;
     Ok(())
+}
+
+/// Whether the service refused what was sent as it is, so trying again won't help.
+/// "Too many reports" is only for now.
+pub fn is_refused(e: &reqwest::Error) -> bool {
+    e.status().is_some_and(|s| s.is_client_error() && s.as_u16() != 429)
 }
 
 #[cfg(test)]

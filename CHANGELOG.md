@@ -4,6 +4,22 @@ All notable changes to open-piano are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-25
+
+### Added
+
+- **Send feedback from the app.** Help ▸ Send feedback, or the small button at the
+  bottom right, sends the developer a message in your own words. System info, the
+  technical log, a screenshot of the app and a way to reach you can go along, and
+  every part is optional. You see the screenshot before it is sent. Without a
+  connection the message is sent the next time you open the app. (`src/feedback.rs`,
+  `report-server/`)
+
+### Fixed
+
+- **A long status text no longer pushes the version button out of the window.**
+  (`src/main.rs`)
+
 ## [0.12.0] - 2026-12-25
 
 ### Added

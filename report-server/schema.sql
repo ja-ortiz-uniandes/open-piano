@@ -17,3 +17,19 @@ CREATE TABLE IF NOT EXISTS reports (
   log       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS reports_received ON reports (received);
+
+-- What players write under Help > Send feedback. Every part is optional.
+CREATE TABLE IF NOT EXISTS feedback (
+  id              TEXT PRIMARY KEY,      -- chosen by the app, the same when it sends again
+  received        TEXT NOT NULL DEFAULT (datetime('now')),
+  description     TEXT,
+  contact         TEXT,
+  version         TEXT,
+  system          TEXT,
+  setup           TEXT,
+  log             TEXT,
+  screenshot      TEXT,                  -- key in the SCREENSHOTS storage
+  screenshot_lost INTEGER NOT NULL DEFAULT 0,
+  issue           INTEGER                -- GitHub issue number, 0 while it is being opened
+);
+CREATE INDEX IF NOT EXISTS feedback_received ON feedback (received);

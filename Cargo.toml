@@ -1,6 +1,6 @@
 [package]
 name = "open-piano"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 description = "Real-time, networked, peer-to-peer acoustic piano visualizer"
 license = "MIT OR Apache-2.0"
@@ -55,6 +55,9 @@ http = "1"
 # Sends problem reports (see report.rs). The version and TLS backend self_update
 # already uses, so nothing new is compiled.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+# Screenshots sent with feedback (see feedback.rs). The version egui's `image`
+# already uses, so nothing new is compiled.
+png = "0.18"
 # P2P transport (see net.rs). iroh gives us NAT traversal for free: peers are
 # dialed by public key, hole punching is attempted automatically, and n0's
 # public relay servers carry the traffic when punching fails (VPN/CGNAT peers),
