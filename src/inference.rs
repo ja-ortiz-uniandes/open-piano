@@ -44,7 +44,8 @@ const HOP_TARGET: usize = 2204;
 
 /// The hop (~0.05 s) while a note is waiting for confirmation, i.e. one of the
 /// hysteresis counters below is running. They count in these hops, so looking
-/// less often the rest of the time doesn't make them slower.
+/// less often the rest of the time doesn't make them slower. Also used all the time
+/// at the highest performance level (`InferenceTunables::eager`).
 const HOP_CONFIRM: usize = 1102;
 
 /// Number of trailing posteriorgram frames to average for the *note* (sustain)
@@ -282,7 +283,8 @@ pub fn run(
         }
         // `absent` only counts for sounding notes; it keeps its last value after.
         let confirming = (0..128).any(|m| if on[m] { absent[m] > 0 } else { present[m] > 0 });
-        hop = if confirming { HOP_CONFIRM } else { HOP_TARGET };
+        let eager = tunables.eager.load(std::sync::atomic::Ordering::Relaxed);
+        hop = if confirming || eager { HOP_CONFIRM } else { HOP_TARGET };
     }
 
     // Release anything still held on shutdown.

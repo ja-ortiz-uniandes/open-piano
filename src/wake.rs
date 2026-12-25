@@ -19,6 +19,7 @@ pub fn install(ctx: &egui::Context) {
 /// Have the GUI run a frame now. Cheap, and does nothing before [`install`].
 pub fn gui() {
     if let Some(ctx) = GUI.get() {
-        ctx.request_repaint();
+        // Not `request_repaint`, which always runs a second frame after this one.
+        ctx.request_repaint_after(std::time::Duration::from_nanos(1));
     }
 }

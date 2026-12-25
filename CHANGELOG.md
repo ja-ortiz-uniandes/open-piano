@@ -4,6 +4,30 @@ All notable changes to open-piano are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-25
+
+### Added
+
+- **Performance that fits the device.** On its battery the app redraws up to 30 times
+  a second, plugged in up to 60, and up to 120 on a powerful computer. It switches by
+  itself when the device is plugged in or unplugged, and the new Performance page in
+  Preferences lets you pick one for good. While playing, the app went from about 63%
+  of one processor core to between 12% and 41% on the Mac it was measured on. MIDI
+  notes still light up right away. (`src/performance.rs`, `src/main.rs`)
+
+### Changed
+
+- **Songs and the metronome keep better time**: the app now redraws exactly when the
+  next note or beat is due, instead of at the next regular redraw. (`src/main.rs`,
+  `src/playback.rs`)
+
+### Fixed
+
+- **Symbols no longer show as empty squares**, such as the dot on "Record training
+  data" and the arrows in "File ▸ Save". (`src/main.rs`)
+- **The Preferences window's frame surrounds the whole window**, not only the menu on
+  the left. (`src/main.rs`)
+
 ## [0.11.0] - 2026-12-25
 
 ### Added

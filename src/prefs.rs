@@ -126,6 +126,11 @@ pub struct Prefs {
     /// How often the input supervisor rescans MIDI ports, in milliseconds.
     pub midi_poll_ms: u64,
 
+    // ---- Performance ----
+    /// How much of the computer to use (see performance.rs).
+    #[serde(deserialize_with = "performance_or_auto")]
+    pub performance: crate::performance::Mode,
+
     // ---- Startup & window ----
     /// Restore compact/normal window mode from the last session at startup.
     pub remember_window_state: bool,
@@ -194,6 +199,14 @@ fn default_idle_pause() -> Limit {
     Limit::finite(30.0)
 }
 
+/// A choice this version doesn't know must not make the whole file unreadable.
+fn performance_or_auto<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::performance::Mode, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
@@ -218,6 +231,7 @@ impl Default for Prefs {
             norm_max_gain: 10.0,
             frame_off: 0.10,
             midi_poll_ms: 1000,
+            performance: crate::performance::Mode::Auto,
             remember_window_state: false,
             compact_mode: false,
             compact_always_on_top: true,
@@ -476,6 +490,16 @@ mod tests {
         assert_eq!(parsed.section_lead_in_s, 2.0);
         assert_eq!(parsed.pedal_deadzone, 0);
         assert_eq!(parsed.normal_window_size, None);
+    }
+
+    #[test]
+    fn an_unknown_performance_choice_keeps_the_other_settings() {
+        use crate::performance::Mode;
+        let read = |json: &str| serde_json::from_str::<Prefs>(json).unwrap();
+        assert_eq!(read("{}").performance, Mode::Auto);
+        assert_eq!(read(r#"{"performance":"save_battery"}"#).performance, Mode::SaveBattery);
+        let odd = read(r#"{"performance":"turbo","threshold":0.5}"#);
+        assert_eq!((odd.performance, odd.threshold), (Mode::Auto, 0.5));
     }
 
     #[test]

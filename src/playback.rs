@@ -941,6 +941,23 @@ impl PlaybackEngine {
         self.loop_state.pad_left_s.is_some() || (self.playing && !self.finished)
     }
 
+    /// Seconds until the next note starts, if the piece is running. Notes sound on the
+    /// frame that reaches them, so the GUI draws one right then instead of leaving the
+    /// rhythm to how often it happens to redraw.
+    pub fn next_note_in(&self) -> Option<f64> {
+        if !self.is_moving() || self.loop_state.pad_left_s.is_some() {
+            return None;
+        }
+        self.display_score()
+            .tracks
+            .iter()
+            .flat_map(|t| &t.notes)
+            .map(|n| n.start_s - self.playhead_s)
+            .filter(|&s| s > 0.0)
+            .min_by(f64::total_cmp)
+            .map(|s| s / self.speed as f64)
+    }
+
     fn begin_loop_pad(&mut self, seg_end: f64) {
         // Park just *inside* the segment so current_segment_index still
         // resolves to the looping segment when the pad ends.
@@ -1489,6 +1506,20 @@ mod tests {
         }
         assert!(pb.finished);
         assert_eq!(pb.playhead_s, 5.0);
+    }
+
+    #[test]
+    fn the_next_note_is_known_ahead() {
+        let (mut pb, synth) = (engine(), Synth::disconnected());
+        assert_eq!(pb.next_note_in(), Some(1.0));
+        pb.jump_to(1.0, &synth); // sounding already: the peer's note at 1.5 is next
+        pb.speed = 0.5;
+        assert_eq!(pb.next_note_in(), Some(1.0));
+        pb.jump_to(3.5, &synth);
+        assert_eq!(pb.next_note_in(), None); // nothing left
+        pb.jump_to(0.0, &synth);
+        pb.playing = false;
+        assert_eq!(pb.next_note_in(), None);
     }
 
     #[test]

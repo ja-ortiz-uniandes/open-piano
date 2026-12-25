@@ -154,6 +154,11 @@ pedal send-on-change for the established patterns).
 - **`wake.rs`**: lets other threads wake the GUI. It only redraws about 10 times a
   second while nothing moves (`PianoApp::is_moving`), so anything put in a channel
   for the GUI that can't wait 100 ms (notes, pedal, packets) needs a `wake::gui()`.
+- **`performance.rs`**: how often to redraw while something moves (30, 60 or 120 times
+  a second) and how often to analyse the microphone. By default chosen from the device:
+  battery, system battery saver, tablet, processor cores. Frames are scheduled, not
+  continuous, so egui's `stable_dt` is wrong here: use `PianoApp::frame_dt`. Anything
+  that makes a sound on a frame must also be in `schedule_next_frame`.
 
 ## Threading model (important)
 
@@ -168,6 +173,7 @@ pedal send-on-change for the established patterns).
 - Net thread (one per host/join session): a current-thread tokio runtime
   driving the iroh endpoint; shuts down when the UI drops its `Peer` handle.
 - Problem-report thread: one-shot, sends what is waiting.
+- Power thread: checks every 5 s whether the device runs on its battery.
 - Auto-update thread: one-shot GitHub API check + download + self-replace.
 
 The non-`Send` `midir` connection never crosses threads — it's owned by the

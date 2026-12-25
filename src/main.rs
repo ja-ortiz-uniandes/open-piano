@@ -25,6 +25,7 @@ mod mac_quit;
 mod midi;
 mod net;
 mod note;
+mod performance;
 mod playback;
 mod prefs;
 mod record;
@@ -147,6 +148,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             wake::install(&cc.egui_ctx);
+            cc.egui_ctx.set_fonts(fonts());
             #[cfg(target_os = "macos")]
             mac_quit::install();
             Ok(Box::new(PianoApp::new(prefs, last_run, native_decorations)))
@@ -157,6 +159,15 @@ fn main() -> eframe::Result<()> {
     // before the app ever starts).
     diag::mark_clean_exit();
     result
+}
+
+/// egui's own fonts, with the monospace one as the last resort for normal text too: it
+/// has symbols the others lack (●, ▸, →), which showed up as empty squares.
+fn fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let last_resort = fonts.families[&egui::FontFamily::Monospace][0].clone();
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().push(last_resort);
+    fonts
 }
 
 /// The version compiled into this build (from Cargo.toml) — what the About
@@ -193,6 +204,10 @@ const COLOR_HEARTBEAT: Duration = Duration::from_secs(1);
 /// How often to redraw while nothing on screen moves. Covers what changes without
 /// anyone asking for a frame: status texts, timers, the heartbeat above.
 const IDLE_REDRAW: Duration = Duration::from_millis(100);
+
+/// The frame time to assume when the last frame doesn't tell: nothing was moving, so
+/// the next one was far away on purpose.
+const DEFAULT_FRAME_DT: f64 = 1.0 / 60.0;
 
 /// How long to keep redrawing at full rate after the last mouse or keyboard event.
 const AWAKE_AFTER_INPUT: Duration = Duration::from_millis(500);
@@ -274,7 +289,7 @@ const TITLEBAR_H: f32 = 30.0;
 /// hardware before it ships silently — the debug-only breadcrumb below is
 /// that check.
 const MAX_DRAG_SPEED: f32 = 6000.0;
-/// `stable_dt` is clamped before it scales the cap: a frame hitch (a slow ONNX
+/// The frame time is clamped before it scales the cap: a frame hitch (a slow ONNX
 /// frame, a resume-from-sleep frame) must not widen the gate into uselessness,
 /// and a very fast frame must not shrink it below a usable step. 25 pt / 400 pt
 /// at the cap above.
@@ -283,8 +298,8 @@ const MAX_DRAG_DT: f32 = 1.0 / 15.0;
 
 /// Clamp a single-frame drag step (`from` -> `to`) to `MAX_DRAG_SPEED`,
 /// scaled by this frame's duration. Shared by the title-bar move-drag.
-fn clamp_drag_step(from: egui::Pos2, to: egui::Pos2, stable_dt: f32) -> egui::Pos2 {
-    let max = MAX_DRAG_SPEED * stable_dt.clamp(MIN_DRAG_DT, MAX_DRAG_DT);
+fn clamp_drag_step(from: egui::Pos2, to: egui::Pos2, frame_dt: f32) -> egui::Pos2 {
+    let max = MAX_DRAG_SPEED * frame_dt.clamp(MIN_DRAG_DT, MAX_DRAG_DT);
     let d = to - from;
     if d.length() <= max {
         to
@@ -296,8 +311,8 @@ fn clamp_drag_step(from: egui::Pos2, to: egui::Pos2, stable_dt: f32) -> egui::Po
 /// Same cap, for a resize handle's incremental `drag_delta()` rather than an
 /// absolute grab-relative offset — `drag_delta()` is immune to grab
 /// staleness but not to a contact swap.
-fn clamp_drag_vec(delta: egui::Vec2, stable_dt: f32) -> egui::Vec2 {
-    let max = MAX_DRAG_SPEED * stable_dt.clamp(MIN_DRAG_DT, MAX_DRAG_DT);
+fn clamp_drag_vec(delta: egui::Vec2, frame_dt: f32) -> egui::Vec2 {
+    let max = MAX_DRAG_SPEED * frame_dt.clamp(MIN_DRAG_DT, MAX_DRAG_DT);
     if delta.length() <= max {
         delta
     } else {
@@ -471,6 +486,7 @@ impl Metronome {
 #[derive(Clone, Copy, PartialEq)]
 enum PrefsSection {
     StartupWindow,
+    Performance,
     RollHistory,
     Appearance,
     Pedal,
@@ -483,8 +499,9 @@ enum PrefsSection {
 
 impl PrefsSection {
     /// Sidebar order.
-    const ALL: [PrefsSection; 9] = [
+    const ALL: [PrefsSection; 10] = [
         PrefsSection::StartupWindow,
+        PrefsSection::Performance,
         PrefsSection::RollHistory,
         PrefsSection::Appearance,
         PrefsSection::Pedal,
@@ -498,6 +515,7 @@ impl PrefsSection {
     fn label(self) -> &'static str {
         match self {
             PrefsSection::StartupWindow => "Startup & window",
+            PrefsSection::Performance => "Performance",
             PrefsSection::RollHistory => "Roll & history",
             PrefsSection::Appearance => "Appearance",
             PrefsSection::Pedal => "Pedal",
@@ -679,6 +697,14 @@ struct PianoApp {
     pointer_still_since: Instant,
     // Last mouse, touch or keyboard activity; see `is_moving`.
     last_ui_input: Instant,
+    // Start of this frame, and the seconds since the one before. Everything that moves
+    // by itself uses this and not egui's `stable_dt`, which assumes 1/60 s whenever a
+    // frame was scheduled for later, as `performance.rs` does.
+    frame_start: Instant,
+    frame_dt: f64,
+    was_moving: bool,
+    pacer: performance::Pacer,
+    power: performance::Monitor,
     last_pointer_pos: Option<egui::Pos2>,
 
     // --- colors (sRGB) ---
@@ -977,6 +1003,11 @@ impl PianoApp {
             mouse_note: None,
             pointer_still_since: Instant::now(),
             last_ui_input: Instant::now(),
+            frame_start: Instant::now(),
+            frame_dt: DEFAULT_FRAME_DT,
+            was_moving: false,
+            pacer: performance::Pacer::new(Instant::now()),
+            power: performance::Monitor::start(),
             last_pointer_pos: None,
             local_color: prefs.local_color,
             color_customized: prefs.local_color != DEFAULT_LOCAL_COLOR,
@@ -1404,6 +1435,10 @@ impl PianoApp {
     fn pump_input(&mut self) {
         self.release_on_backend_switch();
         self.input.tunables.muted.store(self.mic_muted, std::sync::atomic::Ordering::Relaxed);
+        self.input
+            .tunables
+            .eager
+            .store(self.performance().eager_listening(), std::sync::atomic::Ordering::Relaxed);
 
         // Only the microphone backend can hear the synth bleed back; a MIDI piano
         // makes its own sound and the mic isn't even running, so we never gate
@@ -1559,6 +1594,37 @@ impl PianoApp {
             || self.metro.enabled
             || self.scrollback.is_some()
             || self.falling_scrollback.is_some()
+    }
+
+    /// The performance level in effect right now.
+    fn performance(&self) -> performance::Level {
+        self.prefs.performance.level(self.power.device())
+    }
+
+    /// Ask for the next frame: at the performance level's rate while something moves,
+    /// and only now and then otherwise. Notes and packets don't wait for that (see
+    /// wake.rs), and egui redraws by itself for input and its own animations.
+    fn schedule_next_frame(&mut self, ctx: &egui::Context) {
+        self.was_moving = self.is_moving(ctx);
+        let now = Instant::now();
+        let wait = if self.was_moving {
+            let interval = self.performance().frame_interval();
+            let mut wait = self.pacer.until_next(self.frame_start, now, interval);
+            // The app makes these sounds on the frame that reaches them.
+            if let Some(s) = self.playback.as_ref().and_then(|pb| pb.next_note_in()) {
+                wait = wait.min(Duration::from_secs_f64(s));
+            }
+            if let Some(at) = self.metro.next_beat_at {
+                wait = wait.min(at.saturating_duration_since(now));
+            }
+            wait
+        } else {
+            IDLE_REDRAW
+        };
+        // egui takes one predicted frame off every wait. Giving it back also keeps the
+        // wait above zero, which would mean "two frames, now".
+        let predicted = Duration::from_secs_f32(ctx.input(|i| i.predicted_dt));
+        ctx.request_repaint_after(wait + predicted);
     }
 
     /// Says that playing through the microphone is a degraded experience.
@@ -2268,8 +2334,7 @@ impl PianoApp {
             // No input: hold the view for the idle window, then ease home.
             let idle = *self.falling_scrollback_idle_since.get_or_insert_with(Instant::now);
             if idle.elapsed().as_secs_f64() >= scrollback_idle_s {
-                let dt = ui.input(|i| i.stable_dt) as f64;
-                self.falling_scrollback = ease_toward(cur, 0.0, dt, px_per_s);
+                self.falling_scrollback = ease_toward(cur, 0.0, self.frame_dt, px_per_s);
                 if self.falling_scrollback.is_none() {
                     self.falling_scrollback_idle_since = None;
                 }
@@ -2715,7 +2780,7 @@ impl PianoApp {
             update::UpdateState::Ready { version } => {
                 ui.colored_label(
                     egui::Color32::from_rgb(90, 180, 110),
-                    format!("✓ Update ready: v{version}"),
+                    format!("✔ Update ready: v{version}"),
                 );
                 if ui
                     .button("Restart now")
@@ -3270,8 +3335,8 @@ impl PianoApp {
         // window moves under it — a feedback loop that jittered. Reading the
         // live outer rect each frame makes this idempotent instead.
         let target = outer.min + (local - d.grab);
-        let stable_dt = ctx.input(|i| i.stable_dt);
-        let applied = clamp_drag_step(outer.min, target, stable_dt);
+        let frame_dt = self.frame_dt as f32;
+        let applied = clamp_drag_step(outer.min, target, frame_dt);
         if applied != target {
             // Clamp and RE-PIN, do not abort. Without the re-pin the window
             // creeps toward the bogus target at the capped rate for many
@@ -3289,8 +3354,8 @@ impl PianoApp {
                 Area::Ui,
                 format!(
                     "titlebar drag speed cap fired: wanted {:.0}pt/s, capped to {:.0}pt/s",
-                    (target - outer.min).length() / stable_dt.clamp(MIN_DRAG_DT, MAX_DRAG_DT),
-                    (applied - outer.min).length() / stable_dt.clamp(MIN_DRAG_DT, MAX_DRAG_DT),
+                    (target - outer.min).length() / frame_dt.clamp(MIN_DRAG_DT, MAX_DRAG_DT),
+                    (applied - outer.min).length() / frame_dt.clamp(MIN_DRAG_DT, MAX_DRAG_DT),
                 ),
             );
         }
@@ -3463,8 +3528,8 @@ impl PianoApp {
                     // contact swap (a palm taking over from the intended
                     // finger) — cap it the same way the title-bar drag caps
                     // its absolute step.
-                    let stable_dt = ctx.input(|i| i.stable_dt);
-                    let d = clamp_drag_vec(resp.drag_delta(), stable_dt);
+                    let frame_dt = self.frame_dt as f32;
+                    let d = clamp_drag_vec(resp.drag_delta(), frame_dt);
                     let (west, east) = (
                         matches!(dir, D::NorthWest | D::SouthWest | D::West),
                         matches!(dir, D::NorthEast | D::SouthEast | D::East),
@@ -3668,7 +3733,7 @@ impl PianoApp {
                             }
                         }
                     });
-                egui::CentralPanel::default().show_inside(ui, |ui| {
+                let body = egui::CentralPanel::default().show_inside(ui, |ui| {
                     // Cap the tab body to the viewport height (minus a reserve
                     // for chrome/margins) and scroll it — a sane ceiling for
                     // the scroll region *inside* the content pane; the window
@@ -3684,6 +3749,7 @@ impl PianoApp {
                         .show(ui, |ui| {
                             changed |= match self.prefs_section {
                                 PrefsSection::StartupWindow => self.prefs_startup_section(ui),
+                                PrefsSection::Performance => self.prefs_performance_section(ui),
                                 PrefsSection::RollHistory => self.prefs_roll_section(ui),
                                 PrefsSection::Appearance => self.prefs_appearance_section(ui),
                                 PrefsSection::Pedal => self.prefs_pedal_section(ui),
@@ -3695,6 +3761,9 @@ impl PianoApp {
                             };
                         });
                 });
+                // A panel doesn't tell the window how big it is, which left the window's
+                // frame around the navigation only.
+                ui.expand_to_include_rect(body.response.rect);
 
                 // Roll timing is read from `self.roll`'s own fields, so push
                 // any timing edit down — once, whichever tab produced the
@@ -3772,6 +3841,28 @@ impl PianoApp {
         {
             self.set_send_reports(send);
             changed = true;
+        }
+        changed
+    }
+
+    /// The "Performance" tab: how much of the computer to use.
+    fn prefs_performance_section(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        ui.heading("Performance");
+        ui.label("Smoother movement uses more power. MIDI notes light up right away with every choice.");
+        ui.add_space(4.0);
+        for mode in performance::Mode::ALL {
+            changed |= ui
+                .radio_value(&mut self.prefs.performance, mode, mode.label())
+                .changed();
+            ui.indent(mode.label(), |ui| {
+                ui.weak(mode.description());
+                if mode == performance::Mode::Auto {
+                    let (level, why) = self.power.device().level();
+                    ui.weak(format!("For now: {}, because {why}.", level.label()));
+                }
+            });
+            ui.add_space(4.0);
         }
         changed
     }
@@ -4754,6 +4845,15 @@ impl eframe::App for PianoApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        // Clamped: after a stall (a file dialog, a window drag, a system sleep) the
+        // whole stall would count as one frame and fling the playhead past the end.
+        self.frame_dt = if self.was_moving {
+            (now - self.frame_start).as_secs_f64().min(0.1)
+        } else {
+            DEFAULT_FRAME_DT
+        };
+        self.frame_start = now;
         if self.roll.is_paused() {
             // Frames are far apart while nothing moves. Bring the paused clock up to
             // date before a note can start it, or the time since the last frame
@@ -4792,18 +4892,13 @@ impl eframe::App for PianoApp {
 
         // Advance the loaded score's playhead (Listen auto-play / Learn
         // gating). `self.local` is already current from the pumps above.
-        // dt is clamped: after a GUI-thread stall (the blocking rfd file
-        // dialog, a window drag, a system sleep) the first frame's dt is the
-        // whole stall — unclamped it would fling the playhead past the end
-        // of the piece the moment a file is opened.
         if let Some(pb) = &mut self.playback {
-            let dt = (ctx.input(|i| i.stable_dt) as f64).min(0.1);
             let held: std::collections::BTreeSet<u8> = (0..KEY_COUNT)
                 .filter(|&i| self.local[i])
                 .map(|i| MIDI_LOW + i as u8)
                 .collect();
             // The extra args feed Evaluation's scorer; Listen/Learn ignore them.
-            pb.tick(dt, &held, &self.frame_onsets, self.local_pedal, &self.synth);
+            pb.tick(self.frame_dt, &held, &self.frame_onsets, self.local_pedal, &self.synth);
             // A take just finished (Evaluation → EvaluationReview): pop the
             // results window.
             if pb.take_review_transition() {
@@ -5471,8 +5566,8 @@ impl eframe::App for PianoApp {
                     // No input: hold the view for the idle window, then ease home.
                     let idle = *self.scrollback_idle_since.get_or_insert_with(Instant::now);
                     if idle.elapsed().as_secs_f64() >= scrollback_idle_s {
-                        let dt = ctx.input(|i| i.stable_dt) as f64;
-                        self.scrollback = ease_toward(top, self.roll.now_s(), dt, px_per_s);
+                        self.scrollback =
+                            ease_toward(top, self.roll.now_s(), self.frame_dt, px_per_s);
                         if self.scrollback.is_none() {
                             self.scrollback_idle_since = None;
                         }
@@ -5525,14 +5620,7 @@ impl eframe::App for PianoApp {
             }
         });
 
-        // Redraw at the display's rate while something moves, and only now and then
-        // otherwise. Notes and packets don't wait for that (see wake.rs), and egui
-        // redraws by itself for input and its own animations.
-        if self.is_moving(ctx) {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(IDLE_REDRAW);
-        }
+        self.schedule_next_frame(ctx);
     }
 }
 
@@ -6620,6 +6708,39 @@ fn draw_keyboard_layered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// egui draws a character its fonts lack as an empty square.
+    #[test]
+    fn every_symbol_on_screen_exists_in_the_fonts() {
+        let fonts = egui::text::Fonts::new(1.0, 2048, fonts());
+        let font = egui::FontId::proportional(14.0);
+        let mut missing = std::collections::BTreeSet::new();
+        for (file, source) in [
+            ("main.rs", include_str!("main.rs")),
+            ("performance.rs", include_str!("performance.rs")),
+            ("input.rs", include_str!("input.rs")),
+            ("audio.rs", include_str!("audio.rs")),
+            ("inference.rs", include_str!("inference.rs")),
+            ("midi.rs", include_str!("midi.rs")),
+            ("net.rs", include_str!("net.rs")),
+            ("playback.rs", include_str!("playback.rs")),
+            ("record.rs", include_str!("record.rs")),
+            ("roll.rs", include_str!("roll.rs")),
+            ("score.rs", include_str!("score.rs")),
+            ("update.rs", include_str!("update.rs")),
+        ] {
+            for (i, line) in source.lines().enumerate() {
+                // Outside comments, only texts contain anything but ASCII.
+                let code = line.split("//").next().unwrap_or_default();
+                for c in code.chars().filter(|c| !c.is_ascii()) {
+                    if !fonts.has_glyph(&font, c) {
+                        missing.insert(format!("{c:?} in {file}:{}", i + 1));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not in the fonts: {missing:#?}");
+    }
 
     #[test]
     fn seq_ge_uses_wrapping_serial_number_comparison() {

@@ -59,6 +59,8 @@ pub struct InferenceTunables {
     pub frame_off: SharedF32,
     /// The player muted the mic: don't run the model at all.
     pub muted: Arc<AtomicBool>,
+    /// Analyse twice as often, at twice the processor use (see performance.rs).
+    pub eager: Arc<AtomicBool>,
 }
 
 impl InferenceTunables {
@@ -68,6 +70,7 @@ impl InferenceTunables {
             norm_max_gain: SharedF32::new(norm_max_gain),
             frame_off: SharedF32::new(frame_off),
             muted: Arc::new(AtomicBool::new(false)),
+            eager: Arc::new(AtomicBool::new(false)),
         }
     }
 }

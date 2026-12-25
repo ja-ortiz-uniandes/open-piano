@@ -71,6 +71,11 @@ Working today:
   on launch. An **Advanced** section (behind an expander, with a Reset) exposes
   the detector knobs that used to be compile-time constants, live-editable while
   you play. (`src/prefs.rs`)
+- **Performance that fits the device.** On its battery the app redraws up to 30 times
+  a second, plugged in up to 60, and up to 120 on a powerful computer. It switches by
+  itself when you plug in or unplug; **Edit ▸ Preferences ▸ Performance** lets you
+  pick one for good. MIDI notes light up right away either way.
+  (`src/performance.rs`)
 - **Custom window chrome.** The app draws its own title bar — File/Edit menus on
   the left, minimize/maximize/close on the right — so the menus are always the
   topmost row, with window drag, double-click-to-maximize, and edge resizing.
