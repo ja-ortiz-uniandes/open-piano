@@ -286,6 +286,14 @@ async fn run(
         },
     };
 
+    // Our own invite code: this is a second copy of the app on the same machine,
+    // sharing one preferences file and so one identity, and iroh refuses to
+    // connect an endpoint to itself. A one-off identity lets the two connect;
+    // the joiner's isn't in any invite code, so nothing depends on it.
+    let secret = secret.filter(|s| {
+        target.as_ref().is_none_or(|t| t.id != iroh::SecretKey::from_bytes(s).public())
+    });
+
     status("Setting up p2p endpoint…".into());
     // The N0 preset = n0's public relay servers + endpoint discovery. This is
     // what makes the whole thing zero-config across NATs. Pinning `secret_key`
@@ -690,6 +698,19 @@ mod tests {
                 Err(e) => panic!("waiting for {what}: {e}"),
             }
         }
+    }
+
+    /// Two copies of the app on one machine share preferences, identity included.
+    #[test]
+    fn two_copies_sharing_one_identity_can_connect() {
+        let secret = Some(generate_secret());
+        let host = host(secret);
+        let code = wait_for(&host, "invite ticket", |ev| match ev {
+            NetEvent::Ticket { full, .. } => Some(full.clone()),
+            _ => None,
+        });
+        let joiner = join(code, secret);
+        wait_for(&joiner, "joiner connect", |ev| matches!(ev, NetEvent::Connected).then_some(()));
     }
 
     /// End-to-end over real iroh: host issues a ticket, a second endpoint

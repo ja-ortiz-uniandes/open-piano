@@ -1,8 +1,10 @@
 # open-piano
 
 **[⬇ Download the latest version](https://github.com/ja-ortiz-uniandes/open-piano/releases/latest)**
-— grab `open-piano-vX.Y.Z-win-x64.zip`, unzip anywhere, run `open-piano.exe`.
-No installer, no admin rights. Keep this link handy: it's the fallback if an
+— on Windows grab `open-piano-vX.Y.Z-win-x64.zip`, unzip anywhere, run
+`open-piano.exe`. There are also packages for macOS on Apple Silicon
+(`-mac-arm64.zip`, see [first launch on macOS](#first-launch-on-macos)) and Linux
+(`-linux-x64.tar.gz`). No installer, no admin rights. Keep this link handy: it's the fallback if an
 in-app update ever fails to install itself (see
 [Distribution & updates](#distribution--updates)).
 
@@ -260,11 +262,21 @@ off antivirus or UAC. But be aware of code-signing reality:
 In short: portable + unsigned clears SmartScreen with one click and never touches
 security settings; only *enforced SAC* would require code signing.
 
+### First launch on macOS
+
+The app isn't signed with an Apple developer certificate, so macOS blocks it the
+first time you open it. Try to open it once, then go to **System Settings ▸
+Privacy & Security**, scroll down to the message about OpenPiano, and click **Open
+Anyway**. You need to do this once per download. If no MIDI piano is connected,
+macOS then asks to let the app use the microphone.
+
 ## Capturing training data
 
 With a MIDI piano connected, click **Record**. Play. Click again to stop. Each
 session lands in `recordings/session_<unixtime>/` as `audio.wav` + `midi.jsonl` +
-`meta.json`. Then verify alignment:
+`meta.json`. (The `recordings` and `rolls` folders are created where the app was
+started from, or in `Music/open-piano` in your home folder if it can't write
+there, which is the case when it's opened from Finder on a Mac.) Then verify alignment:
 
 ```powershell
 pip install numpy scipy matplotlib

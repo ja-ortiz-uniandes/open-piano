@@ -111,7 +111,7 @@ jobs:
           $name = "open-piano-${{ github.ref_name }}-win-x64"
           New-Item -ItemType Directory -Force $name | Out-Null
           Copy-Item target/release/open-piano.exe $name/
-          Copy-Item README.md $name/
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.md $name/
           Compress-Archive -Path $name -DestinationPath "$name.zip" -Force
 
       # Published as its own asset, NOT inside the zip: the auto-updater only
@@ -177,11 +177,12 @@ jobs:
           <key>CFBundleIconFile</key><string>icon.icns</string>
           <key>LSMinimumSystemVersion</key><string>11.0</string>
           <key>NSHighResolutionCapable</key><true/>
+          <key>NSMicrophoneUsageDescription</key><string>open-piano listens to your piano through the microphone to show the notes you play.</string>
           </dict>
           </plist>
           PLIST
 
-          cp README.md "$name/"
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$name/"
           # ditto (not zip) preserves the .app's resource forks/metadata —
           # Apple's own recommended way to zip a bundle for distribution.
           ditto -c -k --sequesterRsrc --keepParent "$name" "$name.zip"
@@ -200,7 +201,7 @@ jobs:
           mkdir -p "$name"
           cp target/release/open-piano "$name/"
           chmod +x "$name/open-piano"
-          cp README.md "$name/"
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$name/"
           cp assets/open-piano.desktop "$name/"
           cp assets/icon.png "$name/"
           tar czf "$name.tar.gz" "$name"

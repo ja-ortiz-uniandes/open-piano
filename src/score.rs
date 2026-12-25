@@ -2,7 +2,7 @@
 //! playback.rs): a deterministic, read-only timeline of two tracks of notes,
 //! as opposed to roll.rs's live, pausable recording clock.
 //!
-//! Reads both formats the app writes — a Standard MIDI File (+ its `.json`
+//! Reads both formats the app writes — a Standard MIDI File (+ its `.colors.json`
 //! color sidecar) or the self-contained `.jsonl` — plus, best-effort, a
 //! `.segments.json` sidecar holding playback-time segment renames and
 //! manually inserted segment breaks. The original `.mid`/`.jsonl` is never
@@ -505,11 +505,14 @@ impl Score {
     }
 }
 
-/// Colors from the `.mid`'s `<stem>.json` sidecar, or the app defaults when
-/// it's missing/malformed (forgiving: a lost sidecar shouldn't block a load).
+/// Colors from the `.mid`'s `<stem>.colors.json` sidecar, or the app defaults
+/// when it's missing/malformed (forgiving: a lost sidecar shouldn't block a
+/// load). Rolls saved by v0.10.0 and earlier have it as `<stem>.json`.
 fn load_color_sidecar(path: &Path) -> [[u8; 3]; 2] {
     let defaults = [crate::DEFAULT_LOCAL_COLOR, crate::DEFAULT_REMOTE_COLOR];
-    let Ok(text) = std::fs::read_to_string(path.with_extension("json")) else {
+    let Ok(text) = std::fs::read_to_string(crate::roll::color_sidecar_path(path))
+        .or_else(|_| std::fs::read_to_string(path.with_extension("json")))
+    else {
         return defaults;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -565,7 +568,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("op-score-mid-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.mid");
+        // A file of the user's own that happens to share the stem.
+        std::fs::write(dir.join("s.json"), "mine").unwrap();
         roll::save_midi(&sample_roll(), [1, 2, 3], [4, 5, 6], &path).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("s.json")).unwrap(), "mine");
 
         let score = Score::load(&path).expect("own export must load");
         assert_eq!(score.tracks[0].notes.len(), 2); // local: 60, 62
@@ -590,6 +596,10 @@ mod tests {
         assert_eq!(score.segments[1].name, "piece");
         assert!((score.segments[1].end_s - score.duration_s).abs() < 1e-9);
         assert!(score.warning.is_none());
+
+        // Rolls saved by v0.10.0 and earlier carry their colors in `<stem>.json`.
+        std::fs::rename(roll::color_sidecar_path(&path), dir.join("s.json")).unwrap();
+        assert_eq!(Score::load(&path).unwrap().tracks[0].color, [1, 2, 3]);
 
         std::fs::remove_dir_all(&dir).ok();
     }

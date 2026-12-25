@@ -20,7 +20,7 @@ It does two things:
 
 2. **Offset estimate** — detects audio onsets (spectral flux), matches each MIDI
    note-on to the nearest audio onset, and reports the median delta. That delta
-   is the fixed capture latency (USB-MIDI + audio buffering); subtract it from the
+   is the fixed capture latency (USB-MIDI + audio buffering); add it to the
    MIDI times in your training pipeline. Best measured on a calibration take of
    isolated staccato notes.
 
@@ -227,8 +227,8 @@ def estimate_offset(
     and collect ``audio_time - midi_time``. Returns (median_delta, all_deltas).
 
     A positive median means audio onsets land *after* the MIDI timestamps — i.e.
-    MIDI arrives early relative to sound — so subtract it from MIDI times. NaN if
-    there aren't enough matches to be meaningful.
+    MIDI arrives early relative to sound — so add it to MIDI times (a negative
+    one moves them earlier the same way). NaN if there aren't enough matches to be meaningful.
     """
     if len(midi_onsets) == 0 or len(audio_onsets) == 0:
         return float("nan"), np.asarray([], dtype=np.float64)
@@ -332,7 +332,7 @@ def make_figure(
         f"median offset:   {delta_str}",
     ]
     if not np.isnan(median_delta):
-        lines.append(f"→ subtract {median_delta * 1000.0:+.1f} ms from MIDI times")
+        lines.append(f"→ add {median_delta * 1000.0:+.1f} ms to MIDI times")
     ax_info.text(
         0.0, 1.0, "\n".join(lines), va="top", family="monospace", fontsize=10
     )
@@ -384,7 +384,7 @@ def main() -> None:
         print(
             f"Estimated capture offset: {median_delta * 1000.0:+.1f} ms "
             f"(median over {len(deltas)} matched onsets). "
-            f"Subtract this from MIDI times when building training labels."
+            f"Add this to MIDI times when building training labels."
         )
 
     fig = make_figure(session, audio_onsets, median_delta, deltas)

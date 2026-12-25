@@ -34,6 +34,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LOG_FILE_NAME: &str = "open-piano.log";
+/// First line of the block every session starts its part of the log with.
+const SESSION_HEADER: &str = "==== SESSION START ====";
 /// Rotate the live log past this size (two files, so ~2 MiB total on disk).
 const LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// Recent breadcrumbs kept in memory (in addition to on disk) purely so a
@@ -42,8 +44,9 @@ const RING_CAPACITY: usize = 200;
 /// How often [`heartbeat`] should be called (by the input supervisor) to keep
 /// this session's marker looking alive.
 pub const MARKER_HEARTBEAT: Duration = Duration::from_secs(30);
-/// A per-pid marker untouched for this long is presumed dead (crashed, hung,
-/// or killed), not just sleeping — 3x [`MARKER_HEARTBEAT`], so a slow disk or
+/// A per-pid marker whose process is still listed by the OS but which has gone
+/// untouched for this long is presumed dead (hung, or the pid now belongs to
+/// some other program), not just sleeping — 3x [`MARKER_HEARTBEAT`], so a slow disk or
 /// one missed tick can't fake a crash report.
 const MARKER_STALE_AFTER: Duration = Duration::from_secs(90);
 
@@ -87,8 +90,10 @@ pub struct UncleanRun {
     pub pid: u32,
     pub version: String,
     pub started_unix: u64,
-    /// Byte offset into the (possibly since-rotated) log where that session's
-    /// own breadcrumbs begin — feed to [`read_since`] to show its tail.
+    /// The log file that session wrote to and the byte offset where its own
+    /// breadcrumbs begin: feed both to [`read_since`]. Not always the live log,
+    /// which may have been rotated since (see [`find_session_log`]).
+    pub log_file: PathBuf,
     pub log_offset: u64,
 }
 
@@ -141,7 +146,7 @@ pub fn begin_session() -> LastRun {
     // before ORT extraction can fail) — so it's logged separately as a
     // breadcrumb once `main` sets it, not baked into this header.
     let header = format!(
-        "\n==== SESSION START ====\nversion: {}\npid:     {pid}\ntime:    {}\nexe:     {}\n",
+        "\n{SESSION_HEADER}\nversion: {}\npid:     {pid}\ntime:    {}\nexe:     {}\n",
         env!("CARGO_PKG_VERSION"),
         format_unix_iso(started_unix),
         std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
@@ -245,11 +250,32 @@ pub fn log_path() -> PathBuf {
     crate::bundle::app_dir().join(LOG_FILE_NAME)
 }
 
-/// Read up to `max_bytes` of the log starting at `offset`, for the crash-chip
+/// Which log file holds the session `pid` started at `offset`: the live log, or
+/// the rotated one if it was rotated away since, which this very launch may have
+/// just done. Decided by looking for that session's own header at the offset.
+fn find_session_log(live: &Path, pid: u32, offset: u64) -> PathBuf {
+    let has_header = |path: &Path| {
+        let head = read_since(path, offset, 256);
+        // `read_since` falls back to the top of a file shorter than `offset`.
+        fs::metadata(path).is_ok_and(|m| m.len() > offset)
+            && head.trim_start().starts_with(SESSION_HEADER)
+            && head.lines().any(|l| {
+                l.strip_prefix("pid:").is_some_and(|p| p.trim() == pid.to_string())
+            })
+    };
+    let rotated = rotated_path(live);
+    if !has_header(live) && has_header(&rotated) {
+        rotated
+    } else {
+        live.to_path_buf()
+    }
+}
+
+/// Read up to `max_bytes` of a log file starting at `offset`, for the crash-chip
 /// UI. `offset` is clamped to the current file length, so a since-rotated
 /// offset degrades to "from the top of the current file" instead of nothing.
-pub fn read_since(offset: u64, max_bytes: usize) -> String {
-    let Ok(mut file) = File::open(log_path()) else {
+pub fn read_since(path: &Path, offset: u64, max_bytes: usize) -> String {
+    let Ok(mut file) = File::open(path) else {
         return String::new();
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -323,19 +349,64 @@ fn format_unix_iso(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
+/// Where [`rotate_if_needed`] moves a full log.
+fn rotated_path(path: &Path) -> PathBuf {
+    path.with_extension("log.1")
+}
+
 fn rotate_if_needed(path: &Path) {
     let Ok(meta) = fs::metadata(path) else { return };
     if meta.len() < LOG_MAX_BYTES {
         return;
     }
-    let rotated = path.with_extension("log.1");
+    let rotated = rotated_path(path);
     let _ = fs::remove_file(&rotated);
     let _ = fs::rename(path, &rotated);
 }
 
+/// Whether the OS says no process with this id exists. `false` when unsure.
+#[cfg(unix)]
+fn process_is_gone(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    // Signal 0 delivers nothing; it only checks that the target exists.
+    pid > 0
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Whether the OS says no process with this id exists. `false` when unsure.
+#[cfg(windows)]
+fn process_is_gone(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_INVALID_PARAMETER: i32 = 87; // OpenProcess: "no such pid"
+    const WAIT_OBJECT_0: u32 = 0;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    // SAFETY: plain Win32 calls; the handle is checked before use and closed.
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
+        }
+        // A finished process stays openable while anyone holds a handle to it,
+        // but its handle is signaled.
+        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        exited
+    }
+}
+
 /// Find every OTHER process's `session-<pid>.lock` in `dir`. A marker whose
-/// mtime is fresh means that pid is genuinely alive right now (a second
-/// instance running side by side) and is left alone. A stale one means that
+/// process still exists and whose mtime is fresh belongs to a second instance
+/// running side by side, and is left alone. Otherwise the marker is stale: that
 /// process never got to clean up — the strongest signal available that it
 /// crashed, hung, or was killed. Stale markers are consumed (removed) as
 /// they're read, so a crash is only ever reported once; the most recent
@@ -356,12 +427,15 @@ fn scan_stale_markers(dir: &Path) -> LastRun {
         if pid == my_pid {
             continue; // can't happen for a fresh process; defensive
         }
-        let stale = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .is_some_and(|age| age >= MARKER_STALE_AFTER);
+        // The process check is what catches a crash the user relaunches from
+        // right away, when the marker is still fresh.
+        let stale = process_is_gone(pid)
+            || entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                .is_some_and(|age| age >= MARKER_STALE_AFTER);
         if !stale {
             continue; // another instance is genuinely alive right now
         }
@@ -371,7 +445,8 @@ fn scan_stale_markers(dir: &Path) -> LastRun {
             let version = parts.next().unwrap_or_default().to_string();
             let started_unix = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
             let log_offset = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let candidate = UncleanRun { pid, version, started_unix, log_offset };
+            let log_file = find_session_log(&dir.join(LOG_FILE_NAME), pid, log_offset);
+            let candidate = UncleanRun { pid, version, started_unix, log_file, log_offset };
             let better = match &best {
                 None => true,
                 Some(b) => candidate.started_unix >= b.started_unix,
@@ -715,7 +790,10 @@ mod native_unix {
     unsafe fn install_one(sig: c_int, old_slot: &OnceLock<libc::sigaction>) {
         let mut act: libc::sigaction = std::mem::zeroed();
         act.sa_sigaction = handler as usize;
-        act.sa_flags = libc::SA_SIGINFO;
+        // SA_ONSTACK: run on the alternate stack Rust gives each of its threads.
+        // After a stack overflow the normal stack has no room for a handler, so
+        // without this the process died before anything was recorded.
+        act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigemptyset(&mut act.sa_mask);
         let mut old: libc::sigaction = std::mem::zeroed();
         if libc::sigaction(sig, &act, &mut old) == 0 {
@@ -735,4 +813,70 @@ mod native_unix {
 #[cfg(unix)]
 fn install_native_handler() {
     native_unix::install();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("op-diag-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A child process that has already exited, so its pid is free.
+    fn finished_pid() -> u32 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn a_crash_is_reported_even_when_relaunched_right_away() {
+        let dir = temp_dir("fresh");
+        let dead = finished_pid();
+        assert!(process_is_gone(dead));
+        assert!(!process_is_gone(std::process::id()));
+
+        // Both markers were touched just now; only the dead process is a crash.
+        // (The live one is this test's parent: any running pid but our own.)
+        fs::write(dir.join(format!("session-{dead}.lock")), "0.10.0 5 0").unwrap();
+        #[cfg(unix)]
+        let alive = dir.join(format!("session-{}.lock", std::os::unix::process::parent_id()));
+        #[cfg(unix)]
+        fs::write(&alive, "0.10.0 9 0").unwrap();
+
+        assert_eq!(scan_stale_markers(&dir).unclean.map(|u| u.pid), Some(dead));
+        #[cfg(unix)]
+        assert!(alive.exists(), "a running instance must be left alone");
+        assert!(scan_stale_markers(&dir).unclean.is_none(), "reported only once");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_crashed_sessions_log_is_found_after_rotation() {
+        let dir = temp_dir("rotate");
+        let live = dir.join(LOG_FILE_NAME);
+        let session = |pid: u32, note: &str| {
+            format!("\n{SESSION_HEADER}\nversion: 0.10.0\npid:     {pid}\ntime:    x\n{note}\n")
+        };
+        let before = "x".repeat(300);
+        let offset = before.len() as u64;
+        fs::write(&live, format!("{before}{}", session(41, "the crash"))).unwrap();
+        assert_eq!(find_session_log(&live, 41, offset), live);
+
+        // Rotated away, and the fresh log has already grown past the offset.
+        fs::rename(&live, rotated_path(&live)).unwrap();
+        fs::write(&live, session(42, &"y".repeat(500))).unwrap();
+        let found = find_session_log(&live, 41, offset);
+        assert_eq!(found, rotated_path(&live));
+        assert!(read_since(&found, offset, 4096).contains("the crash"));
+        fs::remove_dir_all(&dir).ok();
+    }
 }

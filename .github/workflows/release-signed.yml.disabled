@@ -1,7 +1,9 @@
 # =============================================================================
 # SIGNED release workflow — STAGED, NOT YET ACTIVE.
 #
-# This is a copy of release.yml with a SignPath code-signing step added. It is
+# This is a copy of release.yml (all three platforms) with a SignPath step added
+# that signs the Windows exe. Before activating, diff it against release.yml and
+# carry over anything that changed there since. It is
 # intentionally named `*.yml.disabled` so GitHub Actions ignores it (only `.yml`
 # / `.yaml` files run). Activate it ONLY after the SignPath Foundation approves
 # the project (https://signpath.org/), in three steps:
@@ -24,23 +26,84 @@
 
 name: release (signed)
 
+# Build portable Windows/macOS/Linux packages and publish them as a single
+# GitHub Release whenever a version tag is pushed. To cut a release:
+#
+#     git tag v0.1.0
+#     git push origin v0.1.0
+#
+# The release page then has:
+#   - open-piano-v0.1.0-win-x64.zip     (open-piano.exe, unzip anywhere and run)
+#   - open-piano-v0.1.0-mac-arm64.zip   (OpenPiano.app, unzip anywhere and run)
+#   - open-piano-v0.1.0-linux-x64.tar.gz (open-piano binary + .desktop + icon)
+# — each self-contained (the ONNX model and matching ONNX Runtime are embedded
+# at build time; see src/bundle.rs). No installer, no admin rights on any of
+# the three. Updating is just replacing the package with a newer release's (or
+# letting the in-app auto-updater do exactly that).
+#
+# macOS is Apple Silicon (arm64) only for v1 — no Intel/universal2 build.
+# Neither the macOS .app nor the Windows/Linux binaries are code-signed (see
+# "Next steps: Code signing" in CLAUDE.md); expect Gatekeeper/SmartScreen/
+# Smart App Control friction on first launch, documented in the README.
+
 on:
   push:
     tags:
       - "v*"
+  # Lets a maintainer dry-run the full matrix (build + package, no release)
+  # against any branch before ever pushing a tag — see CLAUDE.md's
+  # verification plan for the macOS/Linux port.
+  workflow_dispatch:
 
+# Needed for the publish job to create a Release with the GitHub-provided token.
 permissions:
-  contents: write # create the Release
+  contents: write
   id-token: write # OIDC, used by SignPath to verify the build's origin
 
 jobs:
-  build-and-release:
-    runs-on: windows-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset_target: win-x64
+            # See .cargo/config.toml: the checked-in `target-cpu=native`
+            # would bake the CI runner's own CPU features (e.g. AVX-512 on
+            # Azure Ice Lake) into the shipped binary, which then dies with
+            # STATUS_ILLEGAL_INSTRUCTION on any consumer CPU without them.
+            # x86-64-v2 (SSE4.2-era baseline, ~2009+) runs everywhere.
+            rustflags: "-C target-cpu=x86-64-v2"
+          - os: macos-latest
+            asset_target: mac-arm64
+            # macos-latest is an Apple Silicon (arm64) runner. v1 targets
+            # Apple Silicon only, and every M-series chip shares one ISA
+            # baseline, but "native" still risks over-tuning to the specific
+            # runner's model — clear it so rustc's own aarch64-apple-darwin
+            # default (already M1-safe) is used instead.
+            rustflags: ""
+          - os: ubuntu-latest
+            asset_target: linux-x64
+            # Same STATUS_ILLEGAL_INSTRUCTION risk as Windows, same fix.
+            rustflags: "-C target-cpu=x86-64-v2"
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      # cpal's Linux backend links libasound (ALSA) via alsa-sys, which
+      # locates it through pkg-config at BUILD time — unlike the X11/Wayland
+      # bindings elsewhere in the dependency tree, which dlopen their system
+      # libraries at runtime and need no dev package here. Confirmed against
+      # a real CI failure: "The system library `alsa` required by crate
+      # `alsa-sys` was not found."
+      - name: Install Linux build dependencies (ALSA headers)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
 
       - name: Cache cargo build
         uses: actions/cache@v4
@@ -56,15 +119,25 @@ jobs:
         with:
           python-version: "3.x"
 
+      # Must run before the build: the model plus this OS's ONNX Runtime
+      # variant are embedded into the exe via include_bytes! (src/bundle.rs),
+      # so they're compile-time inputs now. Unchanged across all three legs —
+      # download_model.py branches on platform.system() itself.
+      - name: Fetch model.onnx + ONNX Runtime
+        run: python download_model.py
+
       - name: Build (release)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release
 
-      # --- Sign the exe with SignPath ----------------------------------------
+      # --- Sign the exe with SignPath (Windows only) --------------------------
       # SignPath signs an artifact produced by THIS workflow run (it verifies the
       # build origin before signing), so we upload the unsigned exe, submit it,
       # and download the signed result back into signed/.
       - name: Upload unsigned exe
         id: unsigned
+        if: matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v4
         with:
           name: open-piano-unsigned
@@ -72,6 +145,7 @@ jobs:
           if-no-files-found: error
 
       - name: Sign via SignPath
+        if: matrix.os == 'windows-latest'
         uses: signpath/github-action-submit-signing-request@v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -84,27 +158,201 @@ jobs:
           output-artifact-directory: signed/
       # signed/open-piano.exe now exists and is code-signed.
 
-      - name: Fetch model.onnx + onnxruntime.dll
-        run: python download_model.py
-
-      - name: Stage portable package
+      - name: Stage portable package (Windows)
+        if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           $name = "open-piano-${{ github.ref_name }}-win-x64"
           New-Item -ItemType Directory -Force $name | Out-Null
-          # Use the SIGNED exe, not target/release/open-piano.exe.
+          # The SIGNED exe, not target/release/open-piano.exe.
           Copy-Item signed/open-piano.exe $name/
-          Copy-Item onnxruntime.dll $name/
-          Copy-Item model.onnx $name/
-          Copy-Item README.md $name/
-          Copy-Item MODEL.md $name/
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.md $name/
           Compress-Archive -Path $name -DestinationPath "$name.zip" -Force
+
+      # Published as its own asset, NOT inside the zip: the auto-updater only
+      # ever swaps the exe, so a zipped PDB would go stale/mismatched after the
+      # first in-app update, and DbgHelp correctly refuses a mismatched PDB.
+      # User-reported crash addresses read as `open-piano.exe+0x1a2b3c` (see
+      # diag.rs); symbolize offline against this exact release's PDB.
+      #
+      # NOTE the source filename: rustc names debug artifacts after the crate
+      # name, which cannot contain hyphens, so it's `open_piano.pdb`
+      # (underscore) even though the binary itself is `open-piano.exe`
+      # (hyphen, matching [package].name) — confirmed against a local
+      # `cargo build --release`, not guessed.
+      #
+      # macOS/Linux equivalents (.dSYM / split debuginfo) are deferred to a
+      # follow-up rather than blocking this port on crash-symbolization
+      # tooling for two new platforms simultaneously — see TODO.md.
+      - name: Stage debug symbols (PDB, Windows only)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: Copy-Item target/release/open_piano.pdb "open-piano-${{ github.ref_name }}-win-x64.pdb"
+
+      # macOS ships a minimal, unsigned .app bundle (no code signing — same
+      # as Windows/Linux; see "Next steps: Code signing" in CLAUDE.md) so
+      # Finder/Launchpad treat it as a real application. `sips`/`iconutil` are
+      # both macOS built-ins — no new dependency to generate icon.icns from
+      # the existing 256x256 assets/icon.png (upscaled for the larger sizes;
+      # cosmetic-only blur, acceptable for an unsigned v1 build).
+      - name: Stage portable package (macOS .app)
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="open-piano-${{ github.ref_name }}-mac-arm64"
+          app="$name/OpenPiano.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/open-piano "$app/Contents/MacOS/open-piano"
+          chmod +x "$app/Contents/MacOS/open-piano"
+
+          iconset="icon.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" assets/icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+            double=$((size * 2))
+            sips -z "$double" "$double" assets/icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$iconset" -o "$app/Contents/Resources/icon.icns"
+          rm -rf "$iconset"
+
+          version="${GITHUB_REF_NAME#v}"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          <key>CFBundleName</key><string>open-piano</string>
+          <key>CFBundleDisplayName</key><string>open-piano</string>
+          <key>CFBundleIdentifier</key><string>com.ja-ortiz-uniandes.open-piano</string>
+          <key>CFBundleVersion</key><string>$version</string>
+          <key>CFBundleShortVersionString</key><string>$version</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleExecutable</key><string>open-piano</string>
+          <key>CFBundleIconFile</key><string>icon.icns</string>
+          <key>LSMinimumSystemVersion</key><string>11.0</string>
+          <key>NSHighResolutionCapable</key><true/>
+          <key>NSMicrophoneUsageDescription</key><string>open-piano listens to your piano through the microphone to show the notes you play.</string>
+          </dict>
+          </plist>
+          PLIST
+
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$name/"
+          # ditto (not zip) preserves the .app's resource forks/metadata —
+          # Apple's own recommended way to zip a bundle for distribution.
+          ditto -c -k --sequesterRsrc --keepParent "$name" "$name.zip"
+
+      # Linux gets no bundle convention — a flat tar.gz (binary + a .desktop
+      # entry + the app icon), matching the existing Windows/macOS "unzip
+      # anywhere, run it" portable philosophy. Wrapped in the same
+      # open-piano-<tag>-<target>/ folder as the other two legs so update.rs's
+      # extraction path stays one shared format across all three OSes.
+      - name: Stage portable package (Linux tar.gz)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="open-piano-${{ github.ref_name }}-linux-x64"
+          mkdir -p "$name"
+          cp target/release/open-piano "$name/"
+          chmod +x "$name/open-piano"
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$name/"
+          cp assets/open-piano.desktop "$name/"
+          cp assets/icon.png "$name/"
+          tar czf "$name.tar.gz" "$name"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.os }}
+          # Each leg only ever produces a subset of these patterns (Windows:
+          # .zip + .pdb; macOS/Linux: one archive each) — `if-no-files-found:
+          # ignore` is intentional, not a mistake.
+          path: |
+            open-piano-${{ github.ref_name }}-*.zip
+            open-piano-${{ github.ref_name }}-*.tar.gz
+            open-piano-${{ github.ref_name }}-*.pdb
+          if-no-files-found: ignore
+
+  # A separate job (not another matrix leg) so `gh release create` runs
+  # exactly once per tag — three matrix legs each calling it for the same tag
+  # would collide (the second/third call errors: release already exists).
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: dist
+          merge-multiple: true
+
+      # 0.x.x tags are still pre-1.0 previews: publish them as GitHub
+      # pre-releases (never "Latest") and mark the title accordingly. Once we tag
+      # v1.0.0+ this branch falls through to a normal latest release.
+      - name: Decide release flags
+        id: flags
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^v0\.') {
+            "title=$tag (preview)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "extra=--prerelease --latest=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "title=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "extra=--latest" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      # Pull the human-written section for this version out of CHANGELOG.md and
+      # use it as the release body. The tag `vX.Y.Z` maps to the `## [X.Y.Z]`
+      # heading; we capture everything up to (but not including) the next
+      # top-level `## [` heading. A missing section fails the job on purpose:
+      # the old behavior (silently falling back to `gh`'s auto-generated
+      # notes) shipped several releases in a row with nothing but a bare
+      # "Full Changelog: vX...vY" diff link, because it's easy to bump
+      # Cargo.toml and tag without remembering to write the changelog entry.
+      # Failing loudly here is what makes that step actually happen. If a
+      # release genuinely needs to go out without a changelog entry, add one
+      # (even a one-liner) rather than bypassing this check.
+      - name: Extract changelog section
+        id: notes
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          $lines = Get-Content CHANGELOG.md
+          $start = $null
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match "^## \[$([regex]::Escape($version))\]") { $start = $i; break }
+          }
+          if ($null -eq $start) {
+            Write-Error "No CHANGELOG.md section found for [$version]. Add a '## [$version] - YYYY-MM-DD' entry (see existing entries for the format) before tagging."
+            exit 1
+          }
+          $body = @()
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^## \[') { break }
+            $body += $lines[$i]
+          }
+          $notes = ($body -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            Write-Error "CHANGELOG.md section for [$version] is empty. Fill it in before tagging."
+            exit 1
+          }
+          $notes | Out-File -FilePath notes.md -Encoding utf8
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create ${{ github.ref_name }}
-          "open-piano-${{ github.ref_name }}-win-x64.zip"
-          --title ${{ github.ref_name }}
-          --generate-notes
+        shell: pwsh
+        run: |
+          $assets = Get-ChildItem dist -File | ForEach-Object { $_.FullName }
+          $args = @("${{ github.ref_name }}") + $assets + @(
+            "--title", "${{ steps.flags.outputs.title }}",
+            "--notes-file", "notes.md"
+          )
+          $args += "${{ steps.flags.outputs.extra }}".Split(" ")
+          gh release create @args

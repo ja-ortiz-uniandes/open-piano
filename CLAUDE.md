@@ -125,7 +125,10 @@ pedal send-on-change for the established patterns).
   concurrent old/new versions never clobber each other) and `ORT_DYLIB_PATH`
   points at it. Consequence: `python download_model.py` is a prerequisite for
   **every** build, not just the mic path. Also owns `app_dir()` — the shared
-  `%LOCALAPPDATA%\open-piano` directory `prefs.rs` and `diag.rs` write into too.
+  `%LOCALAPPDATA%\open-piano` directory `prefs.rs` and `diag.rs` write into too,
+  and `user_files_dir()`, where `recordings/` and `rolls/` go: the working
+  directory, or `~/Music/open-piano` when that isn't writable (an app opened from
+  Finder starts in `/`).
 - **`diag.rs`** — crash diagnostics: a write-through breadcrumb log
   (`%LOCALAPPDATA%\open-piano\open-piano.log`), a panic hook, a native
   (`SetUnhandledExceptionFilter`) handler for the crashes a panic hook can't
@@ -133,6 +136,10 @@ pedal send-on-change for the established patterns).
   per-pid marker file. `begin_session()` is the first statement in `main()`.
   Release builds are `windows_subsystem = "windows"` with no console and no
   OS crash dialogs, so this is the only record of a crash that exists.
+
+- **`mac_quit.rs`** (macOS only): makes Cmd+Q / Quit ask about an unsaved roll.
+  Quit bypasses the window's close request, so this adds the missing
+  `applicationShouldTerminate:` to winit's app delegate.
 
 ## Threading model (important)
 
@@ -162,7 +169,9 @@ monotonic clock), which is how the recorder aligns audio and MIDI.
 - **Python** (tooling like `verify_alignment.py`): always add type hints to all
   Python code — type-hint every function signature (parameters and return type,
   including `-> None`) and add variable annotations where helpful.
-- Don't commit `model.onnx`, `onnxruntime.dll`, or `recordings/` (gitignored).
+- Don't commit `model.onnx`, the ONNX Runtime library (`onnxruntime.dll`,
+  `libonnxruntime.dylib`, `libonnxruntime.so`), `recordings/` or `rolls/`
+  (gitignored).
 
 ## Build / run / test
 
@@ -181,10 +190,11 @@ the tree), so `libasound2-dev` (Debian/Ubuntu) or the equivalent `alsa-lib`
 library `alsa` required by crate `alsa-sys` was not found." (confirmed against
 a real CI failure; see `.github/workflows/release.yml`'s Linux leg).
 
-`cargo test` runs the one automated test: `net::tests::host_join_exchange_notes`
-hosts and joins over real iroh (loopback + relay) and asserts packets flow both
-ways — run it after touching `net.rs`; it needs a network stack and takes a few
-seconds. Everything else is manual. The capture harness was validated against
+`cargo test` runs the unit tests, which live at the bottom of the module they
+cover (playback, roll, score, prefs, record, diag, ...). The ones in `net.rs` host
+and join over real iroh (loopback + relay), so they need a network stack and take
+a few seconds. Rendering, audio devices, real MIDI hardware and live sessions are
+still checked by hand. The capture harness was validated against
 a synthetic session; `verify_alignment.py` recovers a known injected offset to
 within ~1 ms. When changing the recorder or alignment math, re-validate with a
 synthetic session (sine tones at known times + a matching `midi.jsonl`).

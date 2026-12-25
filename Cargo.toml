@@ -20,6 +20,10 @@ midir = "0.10"
 # the project always compiles cleanly even on networks that block the binary
 # CDN. See MODEL.md for obtaining onnxruntime.dll + model.onnx.
 ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+# Checks that ONNX Runtime can be loaded before `ort` tries, because `ort` hangs
+# instead of reporting a failure (see inference.rs::preload_runtime). Same
+# version `ort` itself uses, so nothing new is compiled.
+libloading = "0.9"
 # WAV writing for the training-data capture harness (see record.rs). Pure-Rust,
 # no system deps; writes float32 mono WAV at the mic's native sample rate.
 hound = "3"
@@ -86,6 +90,11 @@ winres = "0.1"
 # runtime weight.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Objective-C messaging for the Cmd+Q hook (see mac_quit.rs). The version winit
+# already uses, so nothing new is compiled.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
 
 [profile.dev]
 # Optimize the audio / pitch-detection math loops even in dev builds.

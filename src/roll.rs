@@ -528,20 +528,33 @@ pub(crate) fn seconds(ticks: u32, us_per_quarter: u32, ppq: u16) -> f64 {
     ticks as f64 / ticks_per_sec
 }
 
-/// Quick save: write `rolls/roll_<unix>.mid` (+ `.json` color sidecar) and
+/// The folder quick saves go to and the file dialogs open in.
+pub fn rolls_dir() -> PathBuf {
+    crate::bundle::user_files_dir().join("rolls")
+}
+
+/// The color sidecar that belongs to the `.mid` at `path`: `<stem>.colors.json`.
+/// It used to be plain `<stem>.json`, a name the user may well have given to a
+/// file of their own next to the `.mid`, which saving then overwrote.
+pub(crate) fn color_sidecar_path(path: &Path) -> PathBuf {
+    path.with_extension("colors.json")
+}
+
+/// Quick save: write `rolls/roll_<unix>.mid` (+ `.colors.json` sidecar) and
 /// return the `.mid` path.
 pub fn save_quick(roll: &Roll, local_color: [u8; 3], remote_color: [u8; 3]) -> io::Result<PathBuf> {
-    std::fs::create_dir_all("rolls")?;
+    let dir = rolls_dir();
+    std::fs::create_dir_all(&dir)?;
     let unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let path = PathBuf::from(format!("rolls/roll_{unix}.mid"));
+    let path = dir.join(format!("roll_{unix}.mid"));
     save_midi(roll, local_color, remote_color, &path)?;
     Ok(path)
 }
 
-/// Write the roll as a Standard MIDI File at `path`, plus a `<stem>.json`
+/// Write the roll as a Standard MIDI File at `path`, plus a `<stem>.colors.json`
 /// sidecar carrying the player colors (the one thing SMF cannot express).
 ///
 /// Layout: format 1 with a conductor track (tempo + instance markers) and one
@@ -659,7 +672,7 @@ pub fn save_midi(
         "local_color": local_color,
         "remote_color": remote_color,
     });
-    std::fs::write(path.with_extension("json"), format!("{sidecar}\n"))
+    std::fs::write(color_sidecar_path(path), format!("{sidecar}\n"))
 }
 
 /// Write the roll as a single self-contained JSONL file: a header line with
@@ -1145,7 +1158,7 @@ mod tests {
         }
         // Sidecar exists and holds the colors.
         let sidecar: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path.with_extension("json")).unwrap())
+            serde_json::from_str(&std::fs::read_to_string(color_sidecar_path(&path)).unwrap())
                 .unwrap();
         assert_eq!(sidecar["local_color"], serde_json::json!([220, 60, 60]));
 

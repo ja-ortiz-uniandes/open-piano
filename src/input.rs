@@ -301,10 +301,11 @@ fn supervise(
         //    un-openable port (held exclusively by another app) never kills a
         //    working mic + ONNX every poll (H4); iterate all non-cooling ports
         //    so an un-openable port 0 doesn't starve a working port 1 (F9). On a
-        //    successful connect, bump the epoch (which force-releases stale keys
-        //    in the UI) *before* the blocking mic teardown, so genuine MIDI
-        //    Note-Ons already arriving on the new connection aren't wiped by a
-        //    switch that bumped the epoch only after `handle.stop()` returned (F8).
+        //    successful connect, `connect_to` itself bumps the epoch (which
+        //    force-releases stale keys in the UI) before the first event of the
+        //    new connection is delivered, so a note struck right then isn't wiped
+        //    by a later bump (F8/R28), and a port that can't be opened never
+        //    releases the active backend's notes, however often it's retried.
         let on_live_midi = matches!(&active, Active::Midi { name, .. } if ports.iter().any(|p| p == name));
         if !on_live_midi {
             let mut opened = None;
@@ -312,14 +313,6 @@ fn supervise(
                 if failed_midi.get(want).is_some_and(|at| at.elapsed() < MIDI_RETRY_COOLDOWN) {
                     continue;
                 }
-                // Bump the epoch *before* `connect_to`, which starts delivering
-                // Note-Ons into `note_tx` the instant it returns: a note struck
-                // in the gap between the callback going live and a later bump was
-                // consumed under the old epoch and then wiped by the force-release
-                // (R28). A failed attempt undoes its bump below (see the `Err`
-                // arm) so a port that can never be opened doesn't force-release
-                // real notes held by the actually-active backend on every retry.
-                epoch.fetch_add(1, Ordering::Relaxed);
                 // Only MIDI gets the pedal sender: the mic backend is never
                 // wired to it (the pedal feature's structural guarantee).
                 match midi::connect_to(
@@ -328,22 +321,13 @@ fn supervise(
                     want,
                     recorder.clone(),
                     pedal_tx.clone(),
+                    &epoch,
                 ) {
                     Ok(conn) => {
                         opened = Some((conn, want.clone()));
                         break;
                     }
                     Err(e) => {
-                        // Undo the speculative bump: this candidate never got far
-                        // enough to deliver a Note-On, so there's nothing for it to
-                        // race against, and leaving it bumped falsely signals a
-                        // backend switch to the UI — force-releasing every key held
-                        // by the *actually* active backend (e.g. the mic) even
-                        // though nothing about it changed. Without this, an
-                        // unopenable-but-still-enumerable port (held by another
-                        // app) retries every MIDI_RETRY_COOLDOWN and force-releases
-                        // real notes each time.
-                        epoch.fetch_sub(1, Ordering::Relaxed);
                         crate::diag::log(
                             crate::diag::Area::Input,
                             format!("MIDI connect failed for '{want}' ({e}); trying next port"),

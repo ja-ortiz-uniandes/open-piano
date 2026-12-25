@@ -8,14 +8,35 @@
 //! rest of the app speaks — routed into the *same* mpsc channel the audio
 //! fallback uses, so the UI never knows the difference.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use midir::{Ignore, MidiInput, MidiInputConnection};
 
 use crate::audio::EngineStatus;
 use crate::note::NoteMsg;
 use crate::record::Recorder;
+
+/// Touch the MIDI system once from the main thread, before anything else does.
+///
+/// CoreMIDI delivers "a device was plugged in" to the run loop of whichever
+/// thread used it first, and its device list only updates when that run loop
+/// spins. The supervisor thread has no run loop, so with it going first a piano
+/// plugged in after launch never showed up (and an unplugged one never went
+/// away). The main thread's run loop is driven by the GUI. No-op elsewhere.
+pub fn init_on_main_thread() {
+    #[cfg(target_os = "macos")]
+    let _ = port_names();
+}
+
+/// Whether a port is ALSA's built-in "Midi Through" loopback rather than an
+/// instrument. It exists on practically every Linux machine and is listed
+/// first, so without this it was always the port picked: a real piano was never
+/// connected and the microphone fallback never started.
+fn is_loopback(port_name: &str) -> bool {
+    port_name.starts_with("Midi Through")
+}
 
 /// List the names of all currently-available MIDI input ports. Returns an empty
 /// vec if the MIDI subsystem can't be initialised or no devices are present.
@@ -29,6 +50,7 @@ pub fn port_names() -> Vec<String> {
         .ports()
         .iter()
         .filter_map(|p| midi_in.port_name(p).ok())
+        .filter(|name| !is_loopback(name))
         .collect()
 }
 
@@ -42,12 +64,19 @@ pub fn port_names() -> Vec<String> {
 /// (dropping it closes the port, exactly like dropping a cpal stream). Fails if
 /// the named port has gone away in the race between scanning and connecting, or
 /// the MIDI stack errors.
+///
+/// Bumps `epoch` (the "backend switched, release every held key" signal, see
+/// `input::InputEngine::switch_epoch`) exactly once if the connection comes up,
+/// and always before the first event from it is delivered. A bump that came
+/// later would wipe a note struck in between, and one made up front would
+/// release the active backend's real notes when the attempt then fails.
 pub fn connect_to(
     note_tx: Sender<NoteMsg>,
     status: &Arc<Mutex<EngineStatus>>,
     want_name: &str,
     recorder: Recorder,
     pedal_tx: Sender<u8>,
+    epoch: &Arc<AtomicU64>,
 ) -> Result<MidiInputConnection<()>, Box<dyn std::error::Error>> {
     let mut midi_in = MidiInput::new("open-piano")?;
     // Ignore sysex/timing/active-sensing chatter. Note on/off *and* control
@@ -63,11 +92,21 @@ pub fn connect_to(
         .find(|p| midi_in.port_name(p).ok().as_deref() == Some(want_name))
         .ok_or("MIDI port disappeared before connect")?;
 
+    // Whoever gets there first (the first event, or this thread once `connect`
+    // returns) does the bump, and the other waits for it to be done.
+    let announced = Arc::new(Once::new());
+    let announce = {
+        let (announced, epoch) = (Arc::clone(&announced), Arc::clone(epoch));
+        move || announced.call_once(|| _ = epoch.fetch_add(1, Ordering::Release))
+    };
+    let announce_from_callback = announce.clone();
+
     let conn = midi_in
         .connect(
             &port,
             "open-piano-in",
             move |_timestamp, message, _| {
+                announce_from_callback();
                 // Tee every message to the capture harness first (a no-op unless
                 // a recording session is active). It logs velocity + CC64 pedal
                 // straight from the raw bytes, independent of the UI path below.
@@ -85,6 +124,7 @@ pub fn connect_to(
         // ConnectError isn't guaranteed to be a boxable std::error::Error
         // (it carries the MidiInput back), so render it via Display.
         .map_err(|e| format!("MIDI connect failed: {e}"))?;
+    announce();
 
     if let Ok(mut s) = status.lock() {
         s.device = format!("MIDI: {want_name}");
@@ -125,4 +165,15 @@ fn parse_pedal(message: &[u8]) -> Option<u8> {
     }
     // 0xB0 = control change (any channel); controller 64 = sustain pedal.
     (message[0] & 0xF0 == 0xB0 && message[1] == 64).then(|| message[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_alsa_loopback_is_skipped() {
+        assert!(is_loopback("Midi Through:Midi Through Port-0 14:0"));
+        assert!(!is_loopback("Digital Piano:Digital Piano MIDI 1 20:0"));
+    }
 }

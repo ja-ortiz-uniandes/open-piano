@@ -23,6 +23,8 @@ recordings/
 rolls/
 model.onnx
 onnxruntime.dll
+libonnxruntime.dylib
+libonnxruntime.so
 __pycache__/
 
 # RustRover

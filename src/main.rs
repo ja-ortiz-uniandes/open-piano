@@ -19,6 +19,8 @@ mod bundle;
 mod diag;
 mod inference;
 mod input;
+#[cfg(target_os = "macos")]
+mod mac_quit;
 mod midi;
 mod net;
 mod note;
@@ -98,6 +100,9 @@ fn main() -> eframe::Result<()> {
         format!("ORT_DYLIB_PATH = {}", std::env::var("ORT_DYLIB_PATH").unwrap_or_default()),
     );
 
+    // Must come before the input supervisor starts using MIDI on its own thread.
+    midi::init_on_main_thread();
+
     let icon = eframe::icon_data::from_png_bytes(bundle::ICON_PNG)
         .expect("assets/icon.png must be a valid PNG (embedded at compile time)");
     // Load prefs here (not inside `PianoApp::new`) so the OS window can be
@@ -137,7 +142,11 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         "open-piano",
         options,
-        Box::new(move |_cc| Ok(Box::new(PianoApp::new(prefs, last_run, native_decorations)))),
+        Box::new(move |_cc| {
+            #[cfg(target_os = "macos")]
+            mac_quit::install(&_cc.egui_ctx);
+            Ok(Box::new(PianoApp::new(prefs, last_run, native_decorations)))
+        }),
     );
     // Belt-and-suspenders: `on_exit` already marks a clean exit, but this
     // covers a return path that skips it (e.g. `run_native` erroring out
@@ -558,6 +567,9 @@ struct PianoApp {
     // "peer" = notes the remote player sends.
     screen_volume: f32,
     screen_muted: bool,
+    // Every synth channel is held at zero because a recording is armed (see
+    // `sync_synth_to_recording`).
+    synth_silenced: bool,
     peer_volume: f32,
     peer_muted: bool,
     threshold: f32,
@@ -645,6 +657,10 @@ struct PianoApp {
     // `synth_note_on/off` can never index out of bounds (R44).
     echo_held: [[bool; synth::CHANNELS]; 128],
     echo_until: [Option<Instant>; 128],
+    // The same hold-off for notes the loaded score sounds (their "voicing now"
+    // half is the `Channel::Playback` column of `echo_held`). Separate because
+    // these yield when the score also asks the player for that very note.
+    playback_echo_until: [Option<Instant>; 128],
 
     // --- mouse "play the on-screen keyboard" input ---
     // The single MIDI note the mouse is currently holding down (one pointer →
@@ -719,9 +735,9 @@ struct PianoApp {
 
     // --- synced metronome (see Metronome + drive_metronome) ---
     metro: Metronome,
-    // Follower's pending metronome on/off request awaiting the host's confirming
+    // Follower's pending metronome on/off + tempo request awaiting the host's confirming
     // echo. A `MetroCtl` rides one unreliable datagram; if it drops, the host's
-    // authoritative heartbeat would silently revert the button. Re-sent on the
+    // authoritative markers would silently revert the button or tempo. Re-sent on the
     // heartbeat until the host's echoed state matches, then cleared (R20).
     metro_ctl_pending: Option<(bool, u16)>,
     // Follower has a local click-table edit not yet acknowledged by the host's
@@ -747,10 +763,10 @@ struct PianoApp {
     // Whether the "Crash report" window (the log tail since `last_unclean`'s
     // offset) is open.
     show_crash_report: bool,
-    // Byte offset into the log that `crash_report_window` reads from — the
-    // relevant session's start when opened from the crash chip, or the file's
-    // last 64 KiB when opened generically from Help ▸ View diagnostics log.
-    crash_report_offset: u64,
+    // The log file and byte offset `crash_report_window` reads from: the
+    // relevant session's start when opened from the crash chip, or the live
+    // log's last 64 KiB when opened from Help ▸ View diagnostics log.
+    crash_report_source: (PathBuf, u64),
 
     // --- persisted user preferences (see prefs.rs + Edit ▸ Preferences) ---
     // Loaded on startup; every Preferences edit mutates this, applies live to
@@ -923,6 +939,7 @@ impl PianoApp {
             synth: synth::Synth::start(),
             screen_volume: 1.0,
             screen_muted: false,
+            synth_silenced: false,
             peer_volume: 1.0,
             peer_muted: false,
             threshold: prefs.threshold,
@@ -946,6 +963,7 @@ impl PianoApp {
             frame_onsets: Vec::new(),
             echo_held: [[false; synth::CHANNELS]; 128],
             echo_until: [None; 128],
+            playback_echo_until: [None; 128],
             mouse_note: None,
             pointer_still_since: Instant::now(),
             last_pointer_pos: None,
@@ -976,7 +994,7 @@ impl PianoApp {
             show_about: false,
             last_unclean: last_run.unclean,
             show_crash_report: false,
-            crash_report_offset: 0,
+            crash_report_source: (diag::log_path(), 0),
             prefs,
             show_prefs: false,
             prefs_section: PrefsSection::StartupWindow,
@@ -1335,10 +1353,10 @@ impl PianoApp {
 
     /// Drain the input channel (MIDI or mic, whichever is active): update local
     /// (red) keys and forward each event to the remote peer.
-    fn pump_input(&mut self) {
-        // If the backend just switched (e.g. a MIDI cable was unplugged), force
-        // every locally-held note off so nothing stays stuck lit, and tell the
-        // peer. A yanked MIDI cable sends no Note Offs, so this is required.
+    /// If the backend just switched (e.g. a MIDI cable was unplugged), force
+    /// every locally-held note off so nothing stays stuck lit, and tell the
+    /// peer. A yanked MIDI cable sends no Note Offs, so this is required.
+    fn release_on_backend_switch(&mut self) {
         let epoch = self.input.switch_epoch();
         if epoch != self.notes_epoch {
             self.notes_epoch = epoch;
@@ -1361,12 +1379,20 @@ impl PianoApp {
             self.roll.release_pedal(roll::Who::Local);
             self.local_pedal = 0;
         }
+    }
+
+    fn pump_input(&mut self) {
+        self.release_on_backend_switch();
 
         // Only the microphone backend can hear the synth bleed back; a MIDI piano
         // makes its own sound and the mic isn't even running, so we never gate
         // genuine MIDI events.
         let mic_source = self.input.source() == Source::Microphone;
         while let Ok(msg) = self.input.notes.try_recv() {
+            // Again for every note: a new connection announces the switch right
+            // before its first one, which may be this one. Released next frame
+            // instead, a key struck this instant would go dark while held.
+            self.release_on_backend_switch();
             // Drop a mic *onset* for a note the synth is voicing (or just
             // stopped voicing): it's our own output echoing back, not a real
             // play. A note-*off* for a note we currently hold locally always
@@ -1446,7 +1472,32 @@ impl PianoApp {
         if self.echo_held[n][0] || self.echo_held[n][1] {
             return true;
         }
-        matches!(self.echo_until[n], Some(t) if Instant::now() < t)
+        let ringing = |until: Option<Instant>| until.is_some_and(|t| Instant::now() < t);
+        if ringing(self.echo_until[n]) {
+            return true;
+        }
+        (self.echo_held[n][synth::Channel::Playback as usize] || ringing(self.playback_echo_until[n]))
+            && !self.playback.as_ref().is_some_and(|pb| pb.expects(midi))
+    }
+
+    /// Follow which notes the loaded score is sounding, so the microphone doesn't
+    /// take them for playing. The engine drives the synth itself, so this looks at
+    /// its state once a frame. A muted score makes no sound to mistake.
+    fn track_playback_echo(&mut self) {
+        let audible = !self.playback_muted && self.playback_volume > 0.0;
+        for midi in 0..128u8 {
+            let sounding =
+                audible && self.playback.as_ref().is_some_and(|pb| pb.is_sounding(midi));
+            let n = midi as usize;
+            let was = std::mem::replace(
+                &mut self.echo_held[n][synth::Channel::Playback as usize],
+                sounding,
+            );
+            if was && !sounding {
+                let holdoff = Duration::from_millis(self.prefs.echo_holdoff_ms);
+                self.playback_echo_until[n] = Some(Instant::now() + holdoff);
+            }
+        }
     }
 
     /// Begin voicing `midi` on the synth and mark it as a live echo source so the
@@ -1497,6 +1548,12 @@ impl PianoApp {
             rec.set_armed(!armed);
         }
 
+        if armed {
+            ui.weak("(app sound off)").on_hover_text(
+                "The score, metronome and peer stay silent while recording, so the \
+                 microphone only picks up your piano",
+            );
+        }
         if recording {
             ui.colored_label(egui::Color32::from_rgb(220, 60, 60), "● REC");
             let midi_n = rec.midi_event_count();
@@ -1532,7 +1589,7 @@ impl PianoApp {
                 .shortcut_text(ui.ctx().format_shortcut(&SAVE_SHORTCUT));
             if ui
                 .add_enabled(!self.roll.is_empty(), save)
-                .on_hover_text("Write the roll to rolls/roll_<time>.mid (+ .json colors)")
+                .on_hover_text("Write the roll to rolls/roll_<time>.mid (+ colors)")
                 .clicked()
             {
                 ui.close_menu();
@@ -1618,8 +1675,7 @@ impl PianoApp {
     /// colliding with a score's "Remote" track visualization would be
     /// nonsense, so opening a file drops any session.
     fn open_score(&mut self) {
-        std::fs::create_dir_all("rolls").ok();
-        let start_dir = std::env::current_dir().unwrap_or_default().join("rolls");
+        let start_dir = dialog_start_dir();
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Piano rolls", &["mid", "midi", "jsonl"])
             .set_directory(start_dir)
@@ -1691,9 +1747,7 @@ impl PianoApp {
     /// the frame simply freezes while the dialog is up, which is standard for
     /// eframe apps on Windows. The chosen extension picks the format.
     fn save_roll_as(&mut self) {
-        // Make sure the default directory exists so the dialog lands there.
-        std::fs::create_dir_all("rolls").ok();
-        let start_dir = std::env::current_dir().unwrap_or_default().join("rolls");
+        let start_dir = dialog_start_dir();
         let Some(path) = rfd::FileDialog::new()
             .add_filter("MIDI + color sidecar", &["mid"])
             .add_filter("Piano-roll JSONL", &["jsonl"])
@@ -1893,7 +1947,10 @@ impl PianoApp {
                 pb.loop_state.remaining = if finite { Some(3) } else { None };
             }
             if let Some(n) = &mut pb.loop_state.remaining {
-                ui.add(egui::DragValue::new(n).range(1..=99));
+                // From 0: the count runs down to it on the last pass, and the
+                // widget forces its value into range, so a minimum of 1 kept
+                // granting one more repeat forever.
+                ui.add(egui::DragValue::new(n).range(0..=99));
             }
             match pb.loop_state.pad_left_s {
                 Some(left) => {
@@ -2133,11 +2190,13 @@ impl PianoApp {
         let scrollback_idle_s = self.prefs.scrollback_idle_s;
         let Some(pb) = &mut self.playback else { return };
         let rect = resp.rect;
-        // Capture the value, not `pb`, so the closure doesn't pin the borrow.
-        // Includes the review offset so clicks land on the time actually drawn
-        // under the pointer, not where the playhead would put it.
-        let playhead = pb.playhead_s + self.falling_scrollback.unwrap_or(0.0);
-        let t_of_y = move |y: f32| playhead + ((rect.bottom() - y) / px_per_s) as f64;
+        // The same view time `draw_falling` uses, including the review offset, so
+        // clicks land on the time actually drawn under the pointer. The playhead
+        // itself won't do: it stands still during a loop's pause while the panel
+        // keeps moving. Captures the value, not `pb`, so the closure doesn't pin
+        // the borrow.
+        let view_s = pb.falling_view().view_s + self.falling_scrollback.unwrap_or(0.0);
+        let view_t_of_y = move |y: f32| view_s + ((rect.bottom() - y) / px_per_s) as f64;
 
         // Wheel/trackpad scroll reviews time. Drag is reserved for the
         // key-range selection below (it only ever reads x), so a vertical
@@ -2201,7 +2260,7 @@ impl PianoApp {
         if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if ui.input(|i| i.modifiers.command) {
-                    pb.score.insert_segment_break(t_of_y(pos.y));
+                    pb.score.insert_segment_break(pb.score_time_at(view_t_of_y(pos.y)));
                     if let Err(e) = pb.score.save_segment_sidecar(&pb.source_path) {
                         self.open_status = format!("couldn't save segment breaks: {e}");
                     }
@@ -2219,7 +2278,7 @@ impl PianoApp {
 
         if resp.secondary_clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                self.pending_break_t = Some(t_of_y(pos.y));
+                self.pending_break_t = Some(pb.score_time_at(view_t_of_y(pos.y)));
             }
         }
         // NOTE: shown while *any* band exists (not only when the click landed
@@ -2657,10 +2716,33 @@ impl PianoApp {
         }
     }
 
+    /// Silence the app while recording and restore it afterwards. `play_synth`
+    /// already holds back screen and peer notes, but a loaded score and the
+    /// metronome drive the synth themselves, and anything coming out of the
+    /// speakers ends up in the training audio without a label.
+    fn sync_synth_to_recording(&mut self) {
+        let armed = self.input.recorder.is_armed();
+        if armed != self.synth_silenced {
+            self.synth_silenced = armed;
+            self.apply_synth_gains();
+        }
+    }
+
     /// Push the current screen/peer volume + mute state down to the synth as
-    /// per-channel gains (muted → 0). Called once on startup and whenever a
-    /// slider or mute toggle changes.
+    /// per-channel gains (muted → 0, and all of them 0 while recording). Called
+    /// once on startup and whenever a slider, mute toggle, or recording changes.
     fn apply_synth_gains(&self) {
+        if self.synth_silenced {
+            for channel in [
+                synth::Channel::Local,
+                synth::Channel::Peer,
+                synth::Channel::Playback,
+                synth::Channel::Metronome,
+            ] {
+                self.synth.set_gain(channel, 0.0);
+            }
+            return;
+        }
         let screen = if self.screen_muted { 0.0 } else { self.screen_volume };
         let peer = if self.peer_muted { 0.0 } else { self.peer_volume };
         let playback = if self.playback_muted { 0.0 } else { self.playback_volume };
@@ -2822,21 +2904,22 @@ impl PianoApp {
         if self.metro_authority() {
             return;
         }
-        self.metro.bpm = bpm.clamp(MIN_BPM, MAX_BPM);
-        self.metro.beats_per_bar = beats_per_bar.max(1);
+        let bpm = bpm.clamp(MIN_BPM, MAX_BPM);
 
-        // Resolve an unacknowledged local on/off request against the host's echo:
-        // only the host confirming *our* requested state clears it. A stale,
-        // pre-request state is ignored so a dropped `MetroCtl` datagram can't
-        // flip our button back — the heartbeat keeps re-requesting until the host
-        // agrees (R20).
-        if let Some((want_on, _)) = self.metro_ctl_pending {
-            if on == want_on {
-                self.metro_ctl_pending = None;
-            } else {
+        // Resolve an unacknowledged local request against the host's echo: only
+        // the host confirming *everything* we asked for, tempo included, clears
+        // it. A stale, pre-request state is ignored so a dropped `MetroCtl`
+        // datagram can't flip our button or tempo back; the heartbeat keeps
+        // re-requesting until the host agrees (R20). Our own clicks carry on at
+        // the requested tempo meanwhile.
+        if let Some(wanted) = self.metro_ctl_pending {
+            if wanted != (on, bpm) {
                 return;
             }
+            self.metro_ctl_pending = None;
         }
+        self.metro.bpm = bpm;
+        self.metro.beats_per_bar = beats_per_bar.max(1);
 
         if !on {
             self.metro.enabled = false;
@@ -4180,14 +4263,12 @@ impl PianoApp {
     /// specific session's start (the crash chip's `[View log]`); `None` shows
     /// the file's last 64 KiB (Help ▸ View diagnostics log, no specific crash
     /// in hand).
-    fn open_crash_report(&mut self, offset: Option<u64>) {
-        self.crash_report_offset = match offset {
-            Some(o) => o,
-            None => {
-                let len = std::fs::metadata(diag::log_path()).map(|m| m.len()).unwrap_or(0);
-                len.saturating_sub(64 * 1024)
-            }
-        };
+    fn open_crash_report(&mut self, session: Option<(PathBuf, u64)>) {
+        self.crash_report_source = session.unwrap_or_else(|| {
+            let path = diag::log_path();
+            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            (path, len.saturating_sub(64 * 1024))
+        });
         self.show_crash_report = true;
     }
 
@@ -4199,7 +4280,8 @@ impl PianoApp {
         if !self.show_crash_report {
             return;
         }
-        let text = diag::read_since(self.crash_report_offset, 64 * 1024);
+        let (path, offset) = &self.crash_report_source;
+        let text = diag::read_since(path, *offset, 64 * 1024);
         egui::Window::new("Crash report")
             .open(&mut self.show_crash_report)
             .default_size([560.0, 420.0])
@@ -4530,6 +4612,14 @@ fn apply(keys: &mut [bool; KEY_COUNT], msg: NoteMsg) {
     }
 }
 
+/// Where the open/save dialogs start: the rolls folder, created if needed so the
+/// dialog really lands there. Absolute, because the native dialogs require it.
+fn dialog_start_dir() -> PathBuf {
+    let dir = roll::rolls_dir();
+    std::fs::create_dir_all(&dir).ok();
+    std::path::absolute(&dir).unwrap_or(dir)
+}
+
 /// Seconds since the Unix epoch, for `prefs.last_join_at` — clock-skew-proof
 /// in the one way that matters here (it survives a restart, unlike
 /// `Instant`), and only ever compared to another call of itself so a wrong
@@ -4572,6 +4662,7 @@ impl eframe::App for PianoApp {
         self.pump_input();
         self.pump_network();
         self.sync_synth_to_source();
+        self.sync_synth_to_recording();
         self.drive_metronome();
         self.roll.tick(Instant::now());
         self.flush_prefs_save();
@@ -4617,6 +4708,7 @@ impl eframe::App for PianoApp {
                 self.show_eval_results = true;
             }
         }
+        self.track_playback_echo();
 
         // Intercept the window ✕ while the roll has unsaved notes: cancel the
         // close (must happen this same frame) and ask instead. `allow_close`
@@ -4627,6 +4719,18 @@ impl eframe::App for PianoApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.show_close_confirm = true;
+        }
+
+        // macOS Quit never reaches the check above (see mac_quit.rs). A running
+        // recording holds it too: the normal close path finalizes the files, where
+        // the system would just end the process.
+        #[cfg(target_os = "macos")]
+        {
+            let unsaved = self.roll.has_unsaved() && !self.allow_close;
+            mac_quit::hold(unsaved || self.input.recorder.is_recording());
+            if mac_quit::take_request() {
+                self.request_close(ctx);
+            }
         }
 
         if ctx.input_mut(|i| i.consume_shortcut(&SAVE_SHORTCUT)) {
@@ -4851,14 +4955,16 @@ impl eframe::App for PianoApp {
                     // Previous run never got to clean up after itself (crash,
                     // hang, Task-Manager kill) — see diag.rs. Dismissible, and
                     // never a modal: the app must stay playable regardless.
-                    if let Some((version, pid, offset)) =
-                        self.last_unclean.as_ref().map(|u| (u.version.clone(), u.pid, u.log_offset))
+                    if let Some((version, pid, session)) = self
+                        .last_unclean
+                        .as_ref()
+                        .map(|u| (u.version.clone(), u.pid, (u.log_file.clone(), u.log_offset)))
                     {
                         ui.separator();
                         ui.colored_label(egui::Color32::from_rgb(210, 100, 60), "⚠ previous run ended unexpectedly")
                             .on_hover_text(format!("v{version} (pid {pid}) didn't exit normally last time"));
                         if ui.small_button("View log").clicked() {
-                            self.open_crash_report(Some(offset));
+                            self.open_crash_report(Some(session));
                         }
                         // Plain ASCII, not "✕": that glyph is missing from
                         // egui's default font on this setup and renders as a

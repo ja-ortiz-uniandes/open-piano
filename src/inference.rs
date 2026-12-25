@@ -274,12 +274,64 @@ pub fn run(
     }
 }
 
-fn load_model() -> ort::Result<Session> {
+fn load_model() -> Result<Session, Box<dyn std::error::Error>> {
+    preload_runtime()?;
     let mut builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(2)?;
     // The model ships inside the exe (see bundle.rs); nothing to find on disk.
-    builder.commit_from_memory(crate::bundle::MODEL)
+    Ok(builder.commit_from_memory(crate::bundle::MODEL)?)
+}
+
+/// Load the ONNX Runtime library ourselves before `ort` does, purely to find out
+/// whether it *can* be loaded.
+///
+/// `ort` (2.0.0-rc.12) can't report that: creating its error value calls into
+/// the very library that failed to load, which waits on the initialisation
+/// already in progress on the same thread, forever. The detector then never
+/// started or stopped, and closing the app, which waits for this thread, hung
+/// too. Mirrors the checks in `ort`'s own `load_dylib_from_path`.
+fn preload_runtime() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::var_os("ORT_DYLIB_PATH")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or("ONNX Runtime is missing (it could not be unpacked)")?;
+    // A relative path is tried next to the exe first, like `ort` does.
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(&path)))
+        .filter(|p| p.exists())
+        .unwrap_or(path);
+
+    // SAFETY: this is the library `ort` is about to load anyway, and the symbol
+    // and struct are ONNX Runtime's stable C entry point.
+    unsafe {
+        let lib = libloading::Library::new(&path).map_err(|e| {
+            // The interesting part (missing, wrong architecture) is in the source.
+            let cause = std::error::Error::source(&e).map(|s| format!(": {s}")).unwrap_or_default();
+            format!("{} could not be loaded ({e}{cause})", path.display())
+        })?;
+        let version = {
+            let get_base: libloading::Symbol<unsafe extern "C" fn() -> *const ort::sys::OrtApiBase> =
+                lib.get(b"OrtGetApiBase")?;
+            let base = get_base();
+            if base.is_null() {
+                return Err("ONNX Runtime returned no API".into());
+            }
+            std::ffi::CStr::from_ptr(((*base).GetVersionString)()).to_string_lossy().into_owned()
+        };
+        let minor = version.split('.').nth(1).and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+        if minor < ort::MINOR_VERSION {
+            return Err(format!(
+                "ONNX Runtime {version} is too old (1.{} or newer needed)",
+                ort::MINOR_VERSION
+            )
+            .into());
+        }
+        // Stays loaded for the life of the process, as `ort` would have it.
+        std::mem::forget(lib);
+    }
+    Ok(())
 }
 
 /// Per-key probabilities for one inference pass (index 0 == MIDI_LOW). `note`
@@ -357,7 +409,11 @@ fn infer(session: &mut Session, audio: &[f32], norm_max_gain: f32, raw_rms: f32)
             .map(|i| tail_reduce(&cands[i], Reduce::Max, ONSET_TAIL))
             .unwrap_or_default(),
     };
-    debug_log_outputs(&cands, note_idx, onset_idx, raw_rms, norm_max_gain, &frames);
+    // Tuning aid only. In a release build it would add a line to the user's
+    // crash log every couple of seconds and push the useful ones out.
+    if cfg!(debug_assertions) {
+        debug_log_outputs(&cands, note_idx, onset_idx, raw_rms, norm_max_gain, &frames);
+    }
     frames
 }
 

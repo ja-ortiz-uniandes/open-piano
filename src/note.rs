@@ -80,12 +80,10 @@ pub enum Packet {
     /// Older peers omit the seq on the wire → decodes as 0, which still applies
     /// (notes are unconditional) but doesn't protect their snapshots.
     Note(NoteMsg, u32),
-    /// The sender's chosen display color, as sRGB `[r, g, b]`. NOTE: the
-    /// *receiver currently ignores the payload* — each player renders the peer
-    /// in a fixed local remote color (see `main.rs`'s `Packet::Color` handler),
-    /// because fresh installs share one default color. The variant is kept on
-    /// the wire (and still sent) so the protocol stays stable if per-peer colors
-    /// are ever honored.
+    /// The sender's chosen display color, as sRGB `[r, g, b]`. The receiver
+    /// renders the peer in it, so a note looks the same on both screens. Two
+    /// fresh installs share one default color; `main.rs`'s `Packet::Color`
+    /// handler has the joiner switch to a fallback in that one case.
     Color([u8; 3]),
     /// The sender's chosen display name (UTF-8). Travels over the network the
     /// same way colors do — each player picks their own name and the other end

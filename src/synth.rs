@@ -24,6 +24,8 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 
+use crate::audio::SharedF32;
+
 /// Maximum simultaneous notes. A two-hand chord plus the peer is well under this;
 /// extra note-ons steal the quietest voice.
 const MAX_VOICES: usize = 24;
@@ -46,10 +48,9 @@ pub enum Channel {
     Local = 0,
     /// Notes received from the remote peer.
     Peer = 1,
-    /// Notes auto-played from a loaded MIDI file. NOTE: main.rs's mic-echo
-    /// bookkeeping (`echo_held`) is sized for the two *live* channels only —
-    /// playback must drive `Synth::note_on/off` directly, never through
-    /// `synth_note_on`/`synth_note_off`.
+    /// Notes auto-played from a loaded MIDI file. The playback engine drives
+    /// `Synth::note_on/off` directly; main.rs keeps the mic from hearing them as
+    /// playing by following what the engine sounds (`track_playback_echo`).
     Playback = 2,
     /// The metronome click (see `Synth::tick`). A player mutes their own click
     /// by setting this channel's gain to 0 — purely local, so it never affects
@@ -61,13 +62,17 @@ pub enum Channel {
 /// `echo_held`, so it can never be indexed out of range by a `Channel`).
 pub const CHANNELS: usize = 4;
 
+/// Each channel's output gain (0.0 = silent, 1.0 = full), indexed by
+/// `Channel as usize`. Shared state rather than a command, because it has to
+/// outlive the output stream: a stream rebuilt after a device change starts from
+/// these, where a one-off command would be lost with the old stream and leave
+/// every channel unmuted at full volume.
+type Gains = [SharedF32; CHANNELS];
+
 /// A command from the GUI thread to the audio callback.
 enum Cmd {
     On(u8, Channel),
     Off(u8, Channel),
-    /// Set a channel's output gain (0.0 = silent). Applied per sample, so it
-    /// fades notes already sounding, not just future ones.
-    Gain(Channel, f32),
     /// Fire a one-shot metronome click at `freq_hz` (the per-beat pitch table
     /// lookup lives in `main.rs`); `accent` (the downbeat) is louder regardless
     /// of pitch, and `volume` (0..1) is the per-beat level from the same table.
@@ -151,8 +156,8 @@ struct SynthState {
     /// Per-channel output gain (indexed by `Channel as usize`), ramped toward
     /// `gain_target` per sample so a mute/unmute fades instead of popping.
     gain: [f32; CHANNELS],
-    /// Where each channel's gain is heading; `Cmd::Gain` sets this, the
-    /// per-sample slew in `next_sample` chases it.
+    /// Where each channel's gain is heading; refreshed from the shared [`Gains`]
+    /// every block, the per-sample slew in `next_sample` chases it.
     gain_target: [f32; CHANNELS],
     /// Per-sample gain-slew coefficient (~5 ms), precomputed from the rate.
     gain_slew: f32,
@@ -169,12 +174,13 @@ struct SynthState {
 }
 
 impl SynthState {
-    fn new(sample_rate: f32) -> Self {
+    fn new(sample_rate: f32, gains: &Gains) -> Self {
+        let gain = gains.each_ref().map(SharedF32::get);
         SynthState {
             voices: [Voice::IDLE; MAX_VOICES],
             sample_rate,
-            gain: [1.0; CHANNELS],
-            gain_target: [1.0; CHANNELS],
+            gain,
+            gain_target: gain,
             // ~5 ms ramp: fast enough to feel instant, slow enough to erase the
             // step discontinuity (click) an instant gain change would make.
             gain_slew: 1.0 - (-1.0 / (0.005 * sample_rate)).exp(),
@@ -356,6 +362,7 @@ impl SynthState {
 /// command sender is cheap, so triggering from the GUI thread never blocks.
 pub struct Synth {
     cmd_tx: Sender<Cmd>,
+    gains: Gains,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -368,11 +375,13 @@ impl Synth {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
+        let gains = full_gains();
+        let gains_for_thread = gains.clone();
 
         let join = thread::Builder::new()
             .name("synth-output".into())
             .spawn(move || {
-                if let Err(e) = output_loop(cmd_rx, stop_for_thread) {
+                if let Err(e) = output_loop(cmd_rx, gains_for_thread, stop_for_thread) {
                     crate::diag::log(crate::diag::Area::Audio, format!("synth disabled: {e}"));
                 }
             })
@@ -380,6 +389,7 @@ impl Synth {
 
         Synth {
             cmd_tx,
+            gains,
             stop,
             join: Some(join),
         }
@@ -390,7 +400,7 @@ impl Synth {
     #[cfg(test)]
     pub fn disconnected() -> Synth {
         let (cmd_tx, _) = mpsc::channel::<Cmd>();
-        Synth { cmd_tx, stop: Arc::new(AtomicBool::new(false)), join: None }
+        Synth { cmd_tx, gains: full_gains(), stop: Arc::new(AtomicBool::new(false)), join: None }
     }
 
     /// Begin sounding `midi` (MIDI note number) on `channel`.
@@ -406,7 +416,7 @@ impl Synth {
     /// Set a channel's output gain (0.0 = silent, 1.0 = full). Takes effect on
     /// the next audio block, fading notes already sounding on that channel.
     pub fn set_gain(&self, channel: Channel, gain: f32) {
-        let _ = self.cmd_tx.send(Cmd::Gain(channel, gain));
+        self.gains[channel as usize].set(gain);
     }
 
     /// Fire a one-shot metronome click at `freq_hz` on [`Channel::Metronome`].
@@ -437,6 +447,10 @@ impl Drop for Synth {
     }
 }
 
+fn full_gains() -> Gains {
+    std::array::from_fn(|_| SharedF32::new(1.0))
+}
+
 /// Supervise the output stream: build it, run it, and — mirroring the capture
 /// side (`audio.rs`) — rebuild it if the device dies (headphones unplugged,
 /// Bluetooth drop, default-device switch) instead of parking a corpse until
@@ -451,6 +465,7 @@ impl Drop for Synth {
 /// running anyway) simply skips draining that block.
 fn output_loop(
     cmd_rx: Receiver<Cmd>,
+    gains: Gains,
     stop: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cmd_rx = Arc::new(Mutex::new(cmd_rx));
@@ -458,7 +473,7 @@ fn output_loop(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        match run_output_stream(&cmd_rx, &stop) {
+        match run_output_stream(&cmd_rx, &gains, &stop) {
             // Clean stop.
             Ok(()) => return Ok(()),
             // Unsupported format never gets better on retry — give up (mute).
@@ -491,6 +506,7 @@ enum OutputError {
 /// cleanly; the next note-on re-triggers them.
 fn run_output_stream(
     cmd_rx: &Arc<Mutex<Receiver<Cmd>>>,
+    gains: &Gains,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), OutputError> {
     // WASAPI on Windows; default host elsewhere (keeps it compiling on dev macs).
@@ -511,7 +527,8 @@ fn run_output_stream(
     let sample_format = config.sample_format();
     let cfg = config.config();
 
-    let mut state = SynthState::new(sample_rate);
+    let mut state = SynthState::new(sample_rate, gains);
+    let gains = gains.clone();
     let env = EnvParams::new(sample_rate);
     // Failure flag set by the cpal error callback and observed by the park loop
     // below, so a mid-session device error triggers a rebuild (R16).
@@ -536,13 +553,13 @@ fn run_output_stream(
                     match cmd {
                         Cmd::On(m, ch) => state.note_on(m, ch),
                         Cmd::Off(m, ch) => state.note_off(m, ch),
-                        Cmd::Gain(ch, g) => state.gain_target[ch as usize] = g,
                         Cmd::Tick(freq_hz, accent, volume) => {
                             state.trigger_click(freq_hz, accent, volume)
                         }
                     }
                 }
             }
+            state.gain_target = gains.each_ref().map(SharedF32::get);
             for frame in $data.chunks_mut($channels) {
                 let s = state.next_sample(&env);
                 for slot in frame.iter_mut() {
@@ -591,4 +608,20 @@ fn run_output_stream(
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rebuilt_stream_keeps_mutes_and_volumes() {
+        let synth = Synth::disconnected();
+        synth.set_gain(Channel::Peer, 0.0);
+        synth.set_gain(Channel::Playback, 0.4);
+        // What every new output stream starts from.
+        let state = SynthState::new(48_000.0, &synth.gains);
+        assert_eq!(state.gain, [1.0, 0.0, 0.4, 1.0]);
+        assert_eq!(state.gain_target, state.gain);
+    }
 }

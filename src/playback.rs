@@ -7,12 +7,15 @@
 //! produces them on their real input — and the playhead is *gated* on the
 //! player actually playing what the score requires, in one of two ways:
 //!
-//! * `require_hold` (default): a literal per-frame check — the playhead only
-//!   moves while every note the practiced tracks say should be sounding
-//!   *right now* is held down. Release early and the paper freezes in place.
+//! * `require_hold` (default): the playhead only moves while every note the
+//!   practiced tracks say should be sounding *right now* is held down. Release
+//!   early and the paper freezes in place, except in a note's last moments
+//!   ([`RELEASE_GRACE_S`]), so a hand can leave one key for the next.
 //! * onset-gate (Synthesia-style "wait mode", `require_hold` off): free-run
 //!   between note onsets, freeze exactly at the next practiced onset until
-//!   the required notes are struck, then continue — releasing early is fine.
+//!   the notes *starting there* are struck, then continue. Releasing early is
+//!   fine, and one press counts for one onset: a repeated note has to be
+//!   played again.
 //!
 //! **Evaluation**: one chosen track goes silent and the playhead free-runs —
 //! a full playthrough is scored live against the score ([`EvaluationState`]).
@@ -32,8 +35,9 @@
 //! well-defined).
 //!
 //! All synth output goes to `Channel::Playback` via `Synth::note_on/off`
-//! directly — never through main.rs's `synth_note_on`/`synth_note_off`,
-//! whose mic-echo bookkeeping is sized for the two live channels only.
+//! directly, not through main.rs's `synth_note_on`/`synth_note_off`. main.rs
+//! keeps the microphone from hearing it as playing by following
+//! [`PlaybackEngine::is_sounding`] each frame.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -49,6 +53,16 @@ const LOOP_PAD_S: f64 = 5.0;
 
 /// Nudge past a satisfied onset-gate so float equality can't re-trigger it.
 const GATE_EPS: f64 = 1e-6;
+
+/// Hold mode: a note that has started stops being required this long before its
+/// written end, and one about to start is accepted this long early. Nobody
+/// changes keys at the exact written instant; without this, letting go of a note
+/// a few milliseconds early froze the paper until it was pressed again.
+const RELEASE_GRACE_S: f64 = 0.08;
+
+/// How far around a practiced note the player may plausibly be playing it (see
+/// [`PlaybackEngine::expects`]).
+const EXPECT_WINDOW_S: f64 = 0.5;
 
 /// Minimum length given to a played note recorded during a take, so a
 /// same-frame press+release (staccato, or a GUI stall pumping On+Off in one
@@ -729,6 +743,9 @@ pub struct PlaybackEngine {
     /// Notes currently sounding on the synth per track (edge detection for
     /// note_on/note_off as the playhead moves).
     sounding: [BTreeSet<u8>; 2],
+    /// Wait mode: keys still held from a press that already satisfied an onset.
+    /// They don't count for a later one until struck again.
+    spent: BTreeSet<u8>,
 }
 
 impl PlaybackEngine {
@@ -761,6 +778,7 @@ impl PlaybackEngine {
             review_score: None,
             review_just_started: false,
             sounding: [BTreeSet::new(), BTreeSet::new()],
+            spent: BTreeSet::new(),
         }
     }
 
@@ -804,36 +822,29 @@ impl PlaybackEngine {
         self.learn.key_range.map_or(true, |(lo, hi)| (lo..=hi).contains(&midi))
     }
 
-    /// The notes the practiced tracks say should be sounding at `t` (scoped
-    /// to the Learn key range, if one is set).
-    fn required_set(&self, t: f64) -> BTreeSet<u8> {
+    /// Every note of the practiced tracks, scoped to the Learn key range.
+    fn practiced_notes(&self) -> impl Iterator<Item = &Note> {
         [Who::Local, Who::Remote]
             .into_iter()
             .filter(|&w| self.practiced(w))
-            .flat_map(|w| self.active_at(w, t).map(|n| n.midi))
-            .filter(|&m| self.in_key_range(m))
-            .collect()
+            .flat_map(|w| self.score.tracks[w.idx()].notes.iter())
+            .filter(|n| self.in_key_range(n.midi))
     }
 
-    /// The union of practiced-track notes active anywhere in `[a, b]` (scoped
-    /// to the Learn key range). Unlike [`required_set`](Self::required_set),
-    /// which samples a single instant, this catches notes shorter than one
-    /// frame's advance so hold-mode gating can't skip them (F32).
-    fn required_over(&self, a: f64, b: f64) -> BTreeSet<u8> {
-        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        let score = self.display_score();
-        [Who::Local, Who::Remote]
-            .into_iter()
-            .filter(|&w| self.practiced(w))
-            .flat_map(|w| {
-                score.tracks[w.idx()]
-                    .notes
-                    .iter()
-                    .filter(move |n| n.start_s <= hi && n.end_s > lo)
-                    .map(|n| n.midi)
-            })
-            .filter(|&m| self.in_key_range(m))
-            .collect()
+    /// Whether the engine is sounding `midi` through the speakers right now.
+    pub fn is_sounding(&self, midi: u8) -> bool {
+        self.sounding.iter().any(|s| s.contains(&midi))
+    }
+
+    /// Whether the player is supposed to be playing `midi` around now. A
+    /// microphone can't tell that press apart from the engine sounding the same
+    /// pitch in the other hand, so it must be let through: ignoring it as echo
+    /// would leave a gate that can never be satisfied.
+    pub fn expects(&self, midi: u8) -> bool {
+        let t = self.playhead_s;
+        self.practiced_notes().any(|n| {
+            n.midi == midi && n.start_s - EXPECT_WINDOW_S <= t && t <= n.end_s + EXPECT_WINDOW_S
+        })
     }
 
     /// Smallest practiced-track note start time >= t, if any. Simultaneous
@@ -853,17 +864,9 @@ impl PlaybackEngine {
             .fold(None, |acc: Option<f64>, t2| Some(acc.map_or(t2, |a| a.min(t2))))
     }
 
-    fn gate_ok(&self, required: &BTreeSet<u8>, held: &BTreeSet<u8>) -> bool {
-        if self.learn.block_wrong {
-            held == required
-        } else {
-            required.is_subset(held)
-        }
-    }
-
     /// Advance one frame. `held` is the player's live held-key set (MIDI
     /// numbers); `onsets` are this frame's note-ons as `(midi, velocity)` and
-    /// `pedal_level` the live CC64 level — both consumed only by Evaluation
+    /// `pedal_level` the live CC64 level, both consumed mainly by Evaluation
     /// (velocity exists only at the instant of attack, so it must arrive
     /// here, not be reconstructed from `held`); `dt_s` is the frame's
     /// wall-clock delta.
@@ -875,6 +878,9 @@ impl PlaybackEngine {
         pedal_level: u8,
         synth: &Synth,
     ) {
+        // A key counts again once it's let go, or struck again within one frame.
+        self.spent.retain(|m| held.contains(m) && !onsets.iter().any(|(o, _)| o == m));
+
         // Loop pad first, with an early return: a single frame must never
         // both finish padding *and* re-cross the segment end below, or a
         // finite repeat count would double-decrement. Gating is deliberately
@@ -950,17 +956,62 @@ impl PlaybackEngine {
         self.finished = self.playhead_s >= dur;
     }
 
-    /// Continuous-hold gate: freeze in place unless everything required across
-    /// the whole tentative advance is held. Gating on the interval, not just the
-    /// current instant, is what keeps a note shorter than one frame's step from
-    /// starting and ending between two samples and never being required (F32) —
-    /// the same class the wait-mode fix (M14) addresses.
-    fn hold_mode_advance(&mut self, dt_s: f64, held: &BTreeSet<u8>) {
-        let new = (self.playhead_s + dt_s * self.speed as f64).min(self.score.duration_s);
-        let required = self.required_over(self.playhead_s, new);
-        if self.gate_ok(&required, held) {
-            self.advance(dt_s);
+    /// Whether hold mode lets the playhead move on from `t`: everything that must
+    /// be down there is and, with `block_wrong`, nothing else is.
+    fn hold_ok(&self, t: f64, held: &BTreeSet<u8>) -> bool {
+        let mut allowed = BTreeSet::new();
+        for n in self.practiced_notes() {
+            if n.start_s > t + RELEASE_GRACE_S || n.end_s <= t {
+                continue;
+            }
+            allowed.insert(n.midi);
+            // Always required at its very start, however short it is, so no note
+            // can be passed without being played.
+            let starting = (n.start_s - t).abs() <= GATE_EPS;
+            let sustaining = n.start_s < t && n.end_s - t > RELEASE_GRACE_S;
+            if (starting || sustaining) && !held.contains(&n.midi) {
+                return false;
+            }
         }
+        !self.learn.block_wrong || held.is_subset(&allowed)
+    }
+
+    /// Continuous-hold gate: advance only while what's required is held. The
+    /// frame is walked from one note start to the next and checked at each, so a
+    /// note that begins and ends within a single frame's step still counts (F32),
+    /// and the notes before and after a boundary are never required together: that
+    /// used to block two notes played back to back for good.
+    fn hold_mode_advance(&mut self, dt_s: f64, held: &BTreeSet<u8>) {
+        let want = (self.playhead_s + dt_s * self.speed as f64).min(self.score.duration_s);
+        while self.hold_ok(self.playhead_s, held) {
+            match self.gate_at_or_after(self.playhead_s + GATE_EPS) {
+                Some(start) if start <= want => self.playhead_s = start,
+                _ => {
+                    self.playhead_s = want;
+                    break;
+                }
+            }
+        }
+        self.finished = self.playhead_s >= self.score.duration_s;
+    }
+
+    /// Whether the onset at `gate` has been played: every note starting there is
+    /// down from a press not already used for an earlier onset. With
+    /// `block_wrong`, the only other keys allowed are notes still sounding there.
+    /// Returns the notes it took, or `None` while something is missing.
+    fn struck_at(&self, gate: f64, held: &BTreeSet<u8>) -> Option<BTreeSet<u8>> {
+        let (mut starting, mut allowed) = (BTreeSet::new(), BTreeSet::new());
+        for n in self.practiced_notes() {
+            if (n.start_s - gate).abs() <= GATE_EPS {
+                starting.insert(n.midi);
+                allowed.insert(n.midi);
+            } else if n.start_s < gate && n.end_s > gate {
+                allowed.insert(n.midi);
+            }
+        }
+        let struck = starting.iter().all(|m| held.contains(m) && !self.spent.contains(m));
+        let clean = !self.learn.block_wrong || held.is_subset(&allowed);
+        (struck && clean).then_some(starting)
     }
 
     /// Onset-gate: free-run up to the next practiced onset, freeze exactly
@@ -971,8 +1022,8 @@ impl PlaybackEngine {
             None => self.playhead_s = want,
             Some(g) if g > self.playhead_s + GATE_EPS => self.playhead_s = want.min(g),
             Some(g) => {
-                let required = self.required_set(g);
-                self.playhead_s = if self.gate_ok(&required, held) {
+                self.playhead_s = if let Some(used) = self.struck_at(g, held) {
+                    self.spent.extend(used);
                     // Advance past the satisfied gate, but not past the *next*
                     // onset: a frame can carry the playhead up to one advance
                     // (0.1–0.2 s) beyond `g`, which would jump over — and never
@@ -1322,6 +1373,19 @@ impl PlaybackEngine {
             None => self.playhead_s,
         };
         FallingView { view_s, wrap: Some(LoopWrap { seg_start_s, seg_end_s, period_s }) }
+    }
+
+    /// The score time drawn at view time `view_t` in the falling-notes panel, for
+    /// turning a click into a position. The two differ only while looping, when
+    /// the panel shows the segment over and over with a silent pad in between.
+    /// The pad isn't part of the score: it maps to the end of the segment.
+    pub fn score_time_at(&self, view_t: f64) -> f64 {
+        match self.falling_view().wrap {
+            Some(w) if view_t > w.seg_end_s => {
+                (w.seg_start_s + (view_t - w.seg_start_s) % w.period_s).min(w.seg_end_s)
+            }
+            _ => view_t,
+        }
     }
 
     /// Segment containing the playhead (the last one at/after the end).
@@ -1893,5 +1957,123 @@ mod tests {
         run_take(&mut pb, &synth, &[]);
         let r = pb.eval_result.as_ref().unwrap();
         assert_eq!((r.matched_count, r.missed_count), (0, 3));
+    }
+
+    /// An engine in Learn mode, practicing a single-track score.
+    fn learning(notes: &[(f64, f64, u8)], require_hold: bool) -> PlaybackEngine {
+        let notes: Vec<Note> = notes
+            .iter()
+            .map(|&(start_s, end_s, midi)| Note { start_s, end_s, midi, velocity: 80 })
+            .collect();
+        let duration_s = notes.iter().map(|n| n.end_s).fold(0.0, f64::max) + 1.0;
+        let score = Score {
+            tracks: [
+                Track { notes, color: [0; 3], pedal_events: vec![] },
+                Track { notes: vec![], color: [0; 3], pedal_events: vec![] },
+            ],
+            duration_s,
+            markers: vec![],
+            first_marker_name: None,
+            segments: vec![ScoreSegment { name: "a".into(), start_s: 0.0, end_s: duration_s }],
+            warning: None,
+        };
+        let mut pb = PlaybackEngine::new(score, PathBuf::from("t.mid"));
+        pb.mode = Mode::Learn;
+        pb.learn.practice = [true, false];
+        pb.learn.require_hold = require_hold;
+        pb
+    }
+
+    /// Run `seconds` at 60 fps with a fixed set of keys down.
+    fn hold(pb: &mut PlaybackEngine, seconds: f64, keys: &[u8]) {
+        let synth = Synth::disconnected();
+        for _ in 0..(seconds * 60.0).round() as usize {
+            pb.tick(1.0 / 60.0, &held(keys), &[], 0, &synth);
+        }
+    }
+
+    #[test]
+    fn hold_mode_passes_between_back_to_back_notes() {
+        for block_wrong in [false, true] {
+            let mut pb = learning(&[(1.0, 2.0, 60), (2.0, 3.0, 62)], true);
+            pb.learn.block_wrong = block_wrong;
+            hold(&mut pb, 1.5, &[]);
+            assert_eq!(pb.playhead_s, 1.0, "waits at the first note");
+            // Holding the first note carries to the boundary and no further.
+            hold(&mut pb, 3.0, &[60]);
+            assert!((pb.playhead_s - 2.0).abs() <= GATE_EPS, "{}", pb.playhead_s);
+            // Moving to the second key, never both down, continues.
+            hold(&mut pb, 0.5, &[62]);
+            assert!(pb.playhead_s > 2.4, "stuck at {}", pb.playhead_s);
+
+            // Same when the first key is let go slightly early.
+            let mut pb = learning(&[(1.0, 2.0, 60), (2.0, 3.0, 62)], true);
+            pb.learn.block_wrong = block_wrong;
+            hold(&mut pb, 1.0, &[]);
+            hold(&mut pb, 0.95, &[60]);
+            assert!(pb.playhead_s < 2.0);
+            hold(&mut pb, 0.5, &[62]);
+            assert!(pb.playhead_s > 2.3, "stuck at {}", pb.playhead_s);
+        }
+    }
+
+    #[test]
+    fn hold_mode_still_requires_notes_shorter_than_a_frame() {
+        let mut pb = learning(&[(1.0, 1.004, 60)], true);
+        hold(&mut pb, 3.0, &[]);
+        assert_eq!(pb.playhead_s, 1.0);
+        hold(&mut pb, 0.5, &[60]);
+        assert!(pb.playhead_s > 1.4);
+    }
+
+    #[test]
+    fn wait_mode_lets_a_long_note_be_released_early() {
+        let mut pb = learning(&[(1.0, 5.0, 36), (2.0, 2.5, 60)], false);
+        hold(&mut pb, 1.5, &[]);
+        hold(&mut pb, 0.2, &[36]);
+        hold(&mut pb, 2.0, &[]); // the bass is let go, long before its end
+        assert_eq!(pb.playhead_s, 2.0);
+        hold(&mut pb, 0.5, &[60]); // only the new note is needed
+        assert!(pb.playhead_s > 2.3, "stuck at {}", pb.playhead_s);
+    }
+
+    #[test]
+    fn wait_mode_wants_a_repeated_note_struck_again() {
+        let mut pb = learning(&[(1.0, 1.4, 60), (2.0, 2.4, 60), (3.0, 3.4, 60)], false);
+        hold(&mut pb, 5.0, &[60]);
+        assert_eq!(pb.playhead_s, 2.0, "one press must not pass two onsets");
+        hold(&mut pb, 0.1, &[]);
+        hold(&mut pb, 5.0, &[60]);
+        assert_eq!(pb.playhead_s, 3.0);
+        // Released and struck again between two frames: only the onset shows it.
+        let synth = Synth::disconnected();
+        pb.tick(1.0 / 60.0, &held(&[60]), &[(60, 80)], 0, &synth);
+        assert!(pb.playhead_s > 3.0);
+    }
+
+    #[test]
+    fn a_practiced_note_is_expected_only_around_its_time() {
+        let mut pb = learning(&[(2.0, 3.0, 60)], false);
+        assert!(!pb.expects(60));
+        hold(&mut pb, 2.5, &[]);
+        assert!(pb.expects(60) && !pb.expects(61));
+        pb.learn.practice = [false, false];
+        assert!(!pb.expects(60), "auto-played, so hearing it is just echo");
+    }
+
+    #[test]
+    fn clicks_during_a_loop_pause_land_where_the_notes_are_drawn() {
+        let (mut pb, synth) = (engine(), Synth::disconnected());
+        assert_eq!(pb.score_time_at(3.0), 3.0); // not looping: as is
+        pb.loop_state.enabled = true;
+        pb.jump_to(2.4, &synth);
+        for _ in 0..10 {
+            pb.tick(0.1, &held(&[]), &[], 0, &synth);
+        }
+        assert!(pb.in_loop_pad());
+        // Segment "a" is 0..2.5 and repeats every 2.5 + LOOP_PAD_S.
+        assert_eq!(pb.score_time_at(1.0), 1.0);
+        assert_eq!(pb.score_time_at(2.5 + 1.0), 2.5); // inside the pad
+        assert!((pb.score_time_at(2.5 + LOOP_PAD_S + 1.0) - 1.0).abs() < 1e-9);
     }
 }

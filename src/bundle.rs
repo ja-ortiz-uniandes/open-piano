@@ -25,7 +25,8 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 /// A cached runtime untouched for at least this long is fair game for the
@@ -94,6 +95,46 @@ pub fn app_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
         .unwrap_or_else(std::env::temp_dir);
     base.join("open-piano")
+}
+
+/// Where the user's own files (`recordings/`, `rolls/`) go.
+///
+/// The working directory, whenever it is usable: that's the project root under
+/// `cargo run` and the unzipped folder when the exe is double-clicked on Windows.
+/// Returned as an empty path so the joined paths stay short on screen. An app
+/// opened from Finder (or some launchers) starts in `/` or another folder it
+/// can't write to, where every save would fail, so those fall back to
+/// `<home>/Music/open-piano`. Not `Documents`, which macOS guards with a
+/// permission prompt, and not [`app_dir`], which users never look inside.
+///
+/// Decided once per run: files must not move between folders mid-session.
+pub fn user_files_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let cwd = std::env::current_dir().ok();
+        if cwd.is_some_and(|d| usable_for_user_files(&d)) {
+            return PathBuf::new();
+        }
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        match std::env::var_os(home) {
+            Some(home) => PathBuf::from(home).join("Music").join("open-piano"),
+            None => app_dir(),
+        }
+    })
+    .clone()
+}
+
+/// Whether `dir` accepts new files. Tries it for real, because permission bits
+/// don't tell the whole story (read-only volumes, Windows ACLs). The filesystem
+/// root never counts, even when writable: nobody means to save there.
+fn usable_for_user_files(dir: &Path) -> bool {
+    if dir.parent().is_none() {
+        return false;
+    }
+    let probe = dir.join(format!(".open-piano-write-test-{}", std::process::id()));
+    let ok = fs::File::create(&probe).is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
 }
 
 /// Make the embedded ONNX Runtime loadable and set `ORT_DYLIB_PATH` to it.
@@ -224,4 +265,17 @@ fn fnv1a(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_files_never_go_to_the_root_or_a_missing_folder() {
+        let tmp = std::env::temp_dir();
+        assert!(usable_for_user_files(&tmp));
+        assert!(!usable_for_user_files(tmp.ancestors().last().unwrap()));
+        assert!(!usable_for_user_files(&tmp.join("open-piano-no-such-folder")));
+    }
 }

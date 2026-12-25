@@ -46,8 +46,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Directory (relative to the working directory / project root) under which each
-/// session gets its own `session_<unix-seconds>` subfolder.
+/// Directory (inside [`crate::bundle::user_files_dir`]) under which each session
+/// gets its own `session_<unix-seconds>` subfolder.
 const RECORDINGS_DIR: &str = "recordings";
 
 /// Flush the WAV header, the MIDI log, and rewrite meta.json at least this often
@@ -67,7 +67,11 @@ const ANCHOR_WINDOW_BUFFERS: u32 = 50;
 /// wrap at 4 GiB (mono f32 = 4 bytes/sample). Past this the header is corrupted
 /// mid-recording (release) or the writer panics (debug); instead we stop audio
 /// (MIDI keeps recording) and surface an error (F17). ~5.8 h @ 48 kHz.
+#[cfg(not(test))]
 const MAX_WAV_SAMPLES: u64 = 1_000_000_000;
+/// Small enough for a unit test to actually reach the cap.
+#[cfg(test)]
+const MAX_WAV_SAMPLES: u64 = 100_000;
 
 /// Cap on audio bytes buffered toward the writer thread. A stalled disk (hung
 /// SMB share, sleeping USB drive) otherwise lets the realtime callback queue
@@ -286,7 +290,8 @@ impl Recorder {
         // can land in the same wall second (the supervisor poll is >=100 ms
         // apart), and a same-named dir would truncate the just-finished
         // session's audio.wav / midi.jsonl (H8).
-        let dir = PathBuf::from(RECORDINGS_DIR)
+        let dir = crate::bundle::user_files_dir()
+            .join(RECORDINGS_DIR)
             .join(format!("session_{wall_unix}_{:03}", now.subsec_millis()));
 
         if let Ok(mut s) = self.session_dir.lock() {
@@ -392,6 +397,13 @@ struct Session {
     dir: PathBuf,
     midi_log: BufWriter<File>,
     wav: Option<hound::WavWriter<BufWriter<File>>>,
+    /// The WAV was closed for good before the session ended (size cap reached, or
+    /// a write failed). A capture that reconnects afterwards must not open it
+    /// again: `WavWriter::create` truncates, which would erase the whole take.
+    wav_closed: bool,
+    /// The reconnected microphone runs at a different sample rate than the open
+    /// WAV, so its buffers are dropped. Cleared if a matching device comes back.
+    audio_rejected: bool,
     // Captured from `AudioFormat` so `meta.json` can be written at `End`.
     sample_rate: u32,
     channels: u16,
@@ -472,6 +484,9 @@ fn writer_loop(
 
             RecEvent::AudioFormat { sample_rate: sr, channels, device } => {
                 if let Some(s) = session.as_mut() {
+                    if s.wav_closed {
+                        continue; // see `Session::wav_closed`
+                    }
                     if s.wav.is_some() {
                         // A WAV is already open: this is a *resume* after a
                         // mid-session capture failure (input.rs keeps the session
@@ -479,14 +494,18 @@ fn writer_loop(
                         // unconditionally, so recreating here would destroy every
                         // prior sample and finalize a corrupt header through the
                         // stale handle (R2). Keep the open writer; the resumed
-                        // audio appends. If the retried device came up with a
-                        // different format we can't append to this WAV — surface
-                        // it rather than silently splicing mismatched audio.
-                        if sr != s.sample_rate || channels != s.channels {
+                        // audio appends. If the retried device came up at a
+                        // different sample rate we can't append to this WAV: its
+                        // samples would play back at the wrong speed. Drop them and
+                        // say so. (Channel count doesn't matter, everything is
+                        // down-mixed to mono before it gets here.)
+                        s.audio_rejected = sr != s.sample_rate;
+                        if s.audio_rejected {
                             set_error(format!(
-                                "capture resumed with a different audio format \
-                                 ({sr} Hz/{channels}ch vs {} Hz/{}ch) — new audio not recorded",
-                                s.sample_rate, s.channels
+                                "the microphone came back at a different sample rate \
+                                 ({sr} Hz instead of {} Hz), so its audio is not being \
+                                 recorded. Stop and start recording to use it",
+                                s.sample_rate
                             ));
                         } else {
                             // Fill the downtime with silence so the sample-index →
@@ -536,8 +555,14 @@ fn writer_loop(
                     set_error("disk too slow — dropping audio; recording may have gaps".into());
                 }
                 if let Some(s) = session.as_mut() {
+                    // Nothing to write to, or audio that doesn't fit the open WAV.
+                    // Skip the bookkeeping too: advancing `last_arrival_s` without
+                    // adding samples would skew `effective_sample_rate`.
+                    if s.wav.is_none() || s.audio_rejected {
+                        maintain(s, &error);
+                        continue;
+                    }
                     let arrival = secs_since(s.t0, at);
-                    s.last_arrival_s = arrival;
                     // A backpressure drop just happened: the samples that were
                     // discarded on the push side left a hole. Fill it with silence
                     // (below) so subsequent audio isn't spliced earlier than its
@@ -590,6 +615,9 @@ fn writer_loop(
                                 report_error(&error, format!("WAV finalize failed: {e}"));
                             }
                         }
+                        s.wav_closed = true;
+                        maintain(s, &error);
+                        continue;
                     }
                     if let Some(w) = s.wav.as_mut() {
                         let mut wrote = true;
@@ -602,11 +630,13 @@ fn writer_loop(
                         if wrote {
                             // Count only what actually reached the writer, so
                             // `meta.json` never describes audio that isn't there.
+                            s.last_arrival_s = arrival;
                             s.sample_count += samples.len() as u64;
                             audio_samples.store(s.sample_count, Ordering::Relaxed);
                         } else {
                             set_error("audio write failed (disk full?); stopping capture".into());
                             s.wav = None; // stop trying; counters stop climbing
+                            s.wav_closed = true;
                         }
                     }
                     // Refine the audio-start anchor over the first few buffers by
@@ -674,6 +704,8 @@ fn open_session(
         dir,
         midi_log,
         wav: None,
+        wav_closed: false,
+        audio_rejected: false,
         sample_rate: 0,
         channels: 0,
         device: String::new(),
@@ -816,4 +848,58 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Record with `feed`, close the session, and return (samples, error shown
+    /// just before the session ended). Cleans up after itself.
+    fn take(feed: impl Fn(&Recorder)) -> (Vec<f32>, String) {
+        // One at a time: sessions are named by the millisecond they start in.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let r = Recorder::new();
+        r.begin();
+        feed(&r);
+        let dir = PathBuf::from(r.session_dir());
+        r.end();
+        r.shutdown();
+        let wav = hound::WavReader::open(dir.join("audio.wav")).unwrap();
+        let samples = wav.into_samples::<f32>().map(Result::unwrap).collect();
+        let _ = fs::remove_dir_all(&dir);
+        (samples, r.error())
+    }
+
+    #[test]
+    fn audio_at_another_sample_rate_is_not_spliced_in() {
+        let (samples, error) = take(|r| {
+            r.audio_format(48_000, 1, "A".into());
+            r.push_audio(vec![0.25; 4_800]);
+            r.audio_format(16_000, 1, "B".into());
+            r.push_audio(vec![0.5; 1_600]);
+            // The first device returns (in stereo, which is down-mixed anyway).
+            r.audio_format(48_000, 2, "A".into());
+            r.push_audio(vec![0.75; 480]);
+        });
+        assert_eq!(samples.iter().filter(|&&s| s == 0.25).count(), 4_800);
+        assert_eq!(samples.iter().filter(|&&s| s == 0.5).count(), 0);
+        assert_eq!(samples.iter().filter(|&&s| s == 0.75).count(), 480);
+        assert!(error.contains("16000 Hz"), "{error}");
+    }
+
+    #[test]
+    fn a_reconnect_after_the_size_cap_keeps_the_recording() {
+        let (samples, _) = take(|r| {
+            r.audio_format(48_000, 1, "A".into());
+            for _ in 0..11 {
+                r.push_audio(vec![0.25; 10_000]);
+            }
+            r.audio_format(48_000, 1, "A".into());
+            r.push_audio(vec![0.5; 10]);
+        });
+        assert_eq!(samples.len(), 100_000);
+        assert!(samples.iter().all(|&s| s == 0.25));
+    }
 }
