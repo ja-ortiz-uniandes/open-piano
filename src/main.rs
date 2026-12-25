@@ -28,6 +28,7 @@ mod note;
 mod playback;
 mod prefs;
 mod record;
+mod report;
 mod roll;
 mod score;
 mod synth;
@@ -1048,6 +1049,15 @@ impl PianoApp {
         // Startup reopen (opt-in): reload the last-opened score. A moved/deleted
         // file falls through to `load_score_path`'s non-panicking "open failed"
         // status — startup never blocks on a stale path.
+        if app.prefs.send_reports {
+            if let Some(run) = &app.last_unclean {
+                let log = diag::read_session(&run.log_file, run.log_offset);
+                report::queue(&report::Report::of_unclean_exit(&run.version, &log));
+            }
+            if app.prefs.reports_announced {
+                report::send_queued();
+            }
+        }
         if let Some(path) = reopen_path {
             app.load_score_path(path);
         } else {
@@ -3751,6 +3761,18 @@ impl PianoApp {
             };
             changed = true;
         }
+        let mut send = self.prefs.send_reports;
+        if ui
+            .checkbox(&mut send, "Send a report when something breaks")
+            .on_hover_text(
+                "The app's version, your type of system and its technical log, without \
+                 your name, recordings, songs or invite codes",
+            )
+            .changed()
+        {
+            self.set_send_reports(send);
+            changed = true;
+        }
         changed
     }
 
@@ -4311,6 +4333,70 @@ impl PianoApp {
             });
     }
 
+    /// Report what broke since the last frame, if the player allows it.
+    fn pump_problems(&mut self) {
+        let problems = diag::take_problems();
+        if problems.is_empty() || !self.prefs.send_reports {
+            return;
+        }
+        for problem in &problems {
+            report::queue(&report::Report::of_problem(problem));
+        }
+        if self.prefs.reports_announced {
+            report::send_queued();
+        }
+    }
+
+    /// The notice about problem reports, shown until it is answered once.
+    fn reports_notice(&mut self, ctx: &egui::Context) {
+        if self.prefs.reports_announced || self.compact_mode {
+            return;
+        }
+        let mut answer = None;
+        egui::Window::new("Problem reports")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(400.0);
+                ui.label(
+                    "If open-piano crashes or something in it breaks, it sends a report \
+                     to its developer, so the problem can be fixed.",
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    "A report has the app's version, your type of system and the app's \
+                     technical log. It doesn't have your name, recordings, songs or \
+                     invite codes.",
+                );
+                ui.add_space(6.0);
+                ui.label("You can change this later in Edit > Preferences > Startup & window.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Don't send reports").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if let Some(send) = answer {
+            self.prefs.reports_announced = true;
+            self.set_send_reports(send);
+            self.prefs.save();
+        }
+    }
+
+    fn set_send_reports(&mut self, send: bool) {
+        self.prefs.send_reports = send;
+        if !send {
+            report::discard_queued();
+        } else if self.prefs.reports_announced {
+            report::send_queued();
+        }
+    }
+
     /// Drain the network event channel: session status (invite code ready,
     /// connect/disconnect) plus the peer's packets (notes, color).
     ///
@@ -4677,6 +4763,7 @@ impl eframe::App for PianoApp {
         self.frame_onsets.clear(); // repopulated by pump_input below
         self.pump_input();
         self.pump_network();
+        self.pump_problems();
         self.sync_synth_to_source();
         self.drive_metronome();
         self.roll.tick(Instant::now());
@@ -5043,6 +5130,7 @@ impl eframe::App for PianoApp {
 
         self.about_window(ctx);
         self.crash_report_window(ctx);
+        self.reports_notice(ctx);
         self.preferences_window(ctx);
         self.unsaved_dialog(ctx);
         self.refine_range_window(ctx);

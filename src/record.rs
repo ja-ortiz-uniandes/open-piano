@@ -917,10 +917,13 @@ fn finalize(
                     format!("app sound {} ({:.1}s)", s.app_sound, started.elapsed().as_secs_f32()),
                 );
             }
-            Err(e) => report_error(
-                &error,
-                format!("couldn't remove the app's own sound from the last recording: {e}"),
-            ),
+            Err(e) => {
+                crate::diag::problem(crate::diag::Area::Record, format!("app sound filter failed: {e}"));
+                report_error(
+                    &error,
+                    format!("couldn't remove the app's own sound from the last recording: {e}"),
+                );
+            }
         }
         busy.fetch_sub(1, Ordering::Relaxed);
     });

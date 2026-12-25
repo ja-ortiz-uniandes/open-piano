@@ -4,6 +4,61 @@ All notable changes to open-piano are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-25
+
+### Added
+
+- **Problem reports.** When the app crashes or something in it breaks, it sends its
+  technical log so the problem can be fixed. A notice explains this once, nothing is
+  sent before you answer it, and it can be turned off there or in Preferences.
+  Personal details are taken out first. (`src/report.rs`, `report-server/`)
+- **The app can play along while you record.** What the score, the metronome and the
+  peer play is taken back out of the recording afterwards, and the original is kept
+  as `audio_unfiltered.wav`. (`src/app_sound.rs`, `src/record.rs`)
+- **A notice that the microphone is the limited way to play**, shown while it is the
+  input. A MIDI piano works best. (`src/main.rs`)
+
+### Changed
+
+- **Much lower processor use.** With nobody playing, the app went from about 37% to
+  5% of one processor core on the Mac it was measured on. It no longer listens while
+  the microphone is muted, listens half as often otherwise (notes from the microphone
+  light up about 0.05 seconds later), and only redraws continuously while something
+  moves. (`src/inference.rs`, `src/wake.rs`, `src/main.rs`)
+- **Song colors are saved as `<name>.colors.json`**, so they can't overwrite another
+  file named after the song. Older color files still load. (`src/roll.rs`)
+- **`verify_alignment.py` says to add the measured offset**, not subtract it, which
+  moved the labels the wrong way. (`verify_alignment.py`)
+
+### Fixed
+
+- **Learn mode no longer gets stuck** on chords and on notes played back to back, and
+  a repeated note has to be played again. (`src/playback.rs`)
+- **A piano plugged in after launch is found on macOS**, and Linux no longer mistakes
+  its built-in "Midi Through" port for a piano. (`src/midi.rs`)
+- **A failed connection to a piano no longer cuts notes that are sounding.**
+  (`src/midi.rs`, `src/input.rs`)
+- **Saving works when the app was opened from Finder.** Files go to
+  `Music/open-piano` when the starting folder can't be written to. (`src/bundle.rs`)
+- **Cmd+Q on macOS asks about unsaved work** instead of closing right away.
+  (`src/mac_quit.rs`)
+- **Recordings survive a microphone that reconnects** with another sample rate or
+  after the size limit. (`src/record.rs`)
+- **The microphone no longer takes the app's own playback for playing.**
+  (`src/main.rs`)
+- **Volumes and mutes are kept when the speaker changes.** (`src/synth.rs`)
+- **Two copies on one computer can connect to each other.** (`src/net.rs`)
+- **A tempo change is no longer lost** when it follows turning the metronome on or
+  off. (`src/main.rs`)
+- **A loop set to a number of repeats now ends after them**, and a break added during
+  a loop's pause lands where you clicked. (`src/main.rs`, `src/playback.rs`)
+- **A crash is reported on the very next launch**, with the right log, and stack
+  overflows are recorded too. (`src/diag.rs`)
+- **A missing or broken ONNX Runtime shows an error** instead of freezing the
+  listening part. (`src/inference.rs`)
+- **The macOS app says why it wants the microphone**, and all downloads include the
+  license files. (`.github/workflows/release.yml`)
+
 ## [0.10.0] - 2026-08-21
 
 ### Added

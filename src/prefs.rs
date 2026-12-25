@@ -148,6 +148,12 @@ pub struct Prefs {
     /// `reopen_last_file` is true. Cleared on explicit File ▸ Close.
     pub last_file_path: Option<PathBuf>,
 
+    // ---- Problem reports ----
+    /// Send a report when something breaks (see report.rs).
+    pub send_reports: bool,
+    /// The notice about that was answered. Nothing is sent before.
+    pub reports_announced: bool,
+
     // ---- Networking ----
     /// This installation's iroh identity: an ed25519 secret key, 32 bytes as 64
     /// lowercase hex chars. Generated on first Host/Join and reused forever, so
@@ -218,6 +224,8 @@ impl Default for Prefs {
             normal_window_size: None,
             reopen_last_file: false,
             last_file_path: None,
+            send_reports: true,
+            reports_announced: false,
             endpoint_secret: None,
             last_join_code: None,
             last_join_at: None,

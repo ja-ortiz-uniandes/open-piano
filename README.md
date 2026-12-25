@@ -180,6 +180,20 @@ Details worth knowing:
   delivery), so an occasional dropped packet is expected and harmless; a key
   that never lights at all is a connection issue, not packet loss.
 
+### Problem reports
+
+When the app crashes or something in it breaks, it sends a report so the problem
+can be fixed. It asks once, the first time you open it, and sends nothing before you
+answer; **Edit ▸ Preferences ▸ Startup & window** turns it off or on later.
+
+A report has the app's version, your type of system (for example `macos aarch64`),
+and the technical log of that session. Your home folder, user name, song file names,
+names of MIDI devices, and network ids and addresses are taken out before it leaves
+your computer. Recordings, songs, your player name and invite codes are never part
+of it. Reports go to a small service on Cloudflare ([`report-server/`](report-server)),
+which deletes the logs after 90 days and doesn't store your network address, and from
+there to a private GitHub repository. (`src/report.rs`)
+
 ### If the app closes with no warning
 
 Every run writes a small log to `%LOCALAPPDATA%\open-piano\open-piano.log` —

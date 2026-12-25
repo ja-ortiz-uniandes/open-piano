@@ -141,6 +141,12 @@ pedal send-on-change for the established patterns).
   Release builds are `windows_subsystem = "windows"` with no console and no
   OS crash dialogs, so this is the only record of a crash that exists.
 
+- **`report.rs`**: sends a problem report after an unclean exit, a panic in a
+  background thread, or a `diag::problem(...)`. Never before the one-time notice was
+  answered, and `redact` takes personal details out first: when you log something new
+  that could identify a player (a path, a name, an address), extend it and its test.
+  The receiving end is `report-server/` (Cloudflare Worker, deployed by hand). A
+  development build only sends with `OPEN_PIANO_REPORT_URL` set.
 - **`mac_quit.rs`** (macOS only): makes Cmd+Q / Quit ask about an unsaved roll.
   Quit bypasses the window's close request, so this adds the missing
   `applicationShouldTerminate:` to winit's app delegate.
@@ -161,6 +167,7 @@ pedal send-on-change for the established patterns).
 - App-sound filter thread (one per finished recording the app was audible in).
 - Net thread (one per host/join session): a current-thread tokio runtime
   driving the iroh endpoint; shuts down when the UI drops its `Peer` handle.
+- Problem-report thread: one-shot, sends what is waiting.
 - Auto-update thread: one-shot GitHub API check + download + self-replace.
 
 The non-`Send` `midir` connection never crosses threads — it's owned by the

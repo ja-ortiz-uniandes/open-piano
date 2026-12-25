@@ -61,6 +61,7 @@ pub enum Area {
     Prefs,
     Bundle,
     Ui,
+    Report,
 }
 
 impl Area {
@@ -75,6 +76,7 @@ impl Area {
             Area::Prefs => "prefs",
             Area::Bundle => "bundle",
             Area::Ui => "ui",
+            Area::Report => "report",
         }
     }
 }
@@ -97,8 +99,22 @@ pub struct UncleanRun {
     pub log_offset: u64,
 }
 
+/// Something that broke in this session without ending it.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Problem {
+    /// A background thread panicked; the log has the details.
+    Panic,
+    /// See [`problem`].
+    Error(String),
+}
+
+/// Problems the GUI hasn't picked up yet (to report them, see report.rs).
+static PROBLEMS: Mutex<Vec<Problem>> = Mutex::new(Vec::new());
+
 struct LogState {
     file: File,
+    /// Where this session's part of the log starts.
+    offset: u64,
     ring: VecDeque<String>,
     /// This process's own `session-<pid>.lock`, removed by [`mark_clean_exit`].
     marker_path: PathBuf,
@@ -170,6 +186,7 @@ pub fn begin_session() -> LastRun {
 
     let _ = LOG.set(Mutex::new(LogState {
         file,
+        offset: log_offset,
         ring: VecDeque::with_capacity(RING_CAPACITY),
         marker_path,
     }));
@@ -242,6 +259,42 @@ fn log_impl(area: Area, msg: String) {
         }
         state.ring.push_back(line);
     }
+}
+
+/// Log an error that shouldn't happen, so it gets reported as well. For what is
+/// wrong with the app, not for what players run into (no microphone, no network).
+pub fn problem(area: Area, msg: impl Into<String>) {
+    let msg = msg.into();
+    log(area, msg.clone());
+    add_problem(Problem::Error(msg));
+}
+
+fn add_problem(problem: Problem) {
+    let mut problems = PROBLEMS.lock().unwrap_or_else(|e| e.into_inner());
+    if !problems.contains(&problem) {
+        problems.push(problem);
+    }
+}
+
+/// The problems since the last call.
+pub fn take_problems() -> Vec<Problem> {
+    std::mem::take(&mut PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// This session's log so far.
+pub fn this_session() -> String {
+    let offset = LOG.get().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()).offset);
+    offset.map(|offset| read_session(&log_path(), offset)).unwrap_or_default()
+}
+
+/// The log of the one session that starts at `offset`.
+pub fn read_session(path: &Path, offset: u64) -> String {
+    let mut text = read_since(path, offset, 4 * LOG_MAX_BYTES as usize);
+    let own_header = text.find(SESSION_HEADER).map_or(0, |at| at + SESSION_HEADER.len());
+    if let Some(next) = text[own_header..].find(SESSION_HEADER) {
+        text.truncate(own_header + next);
+    }
+    text
 }
 
 /// `%LOCALAPPDATA%\open-piano\open-piano.log` (or the fallback temp dir — see
@@ -510,6 +563,8 @@ fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
     // different threads can't interleave their records.
     let _ = state.file.write_all(text.as_bytes());
     let _ = state.file.sync_all();
+    drop(state);
+    add_problem(Problem::Panic);
 }
 
 // ---- Shared hand-rolled formatting for the native crash handlers below ----

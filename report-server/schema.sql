@@ -1,0 +1,19 @@
+CREATE TABLE IF NOT EXISTS problems (
+  signature  TEXT PRIMARY KEY,
+  kind       TEXT NOT NULL,
+  version    TEXT NOT NULL,              -- the latest one that reported it
+  first_seen TEXT NOT NULL DEFAULT (datetime('now')),
+  last_seen  TEXT NOT NULL DEFAULT (datetime('now')),
+  count      INTEGER NOT NULL DEFAULT 1,
+  issue      INTEGER                     -- GitHub issue number, once there is one
+);
+
+CREATE TABLE IF NOT EXISTS reports (
+  id        INTEGER PRIMARY KEY,
+  received  TEXT NOT NULL DEFAULT (datetime('now')),
+  signature TEXT NOT NULL,
+  version   TEXT NOT NULL,
+  system    TEXT NOT NULL,
+  log       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reports_received ON reports (received);

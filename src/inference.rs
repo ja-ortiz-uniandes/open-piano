@@ -129,6 +129,7 @@ pub fn run(
             // The model is embedded, so this is an ONNX Runtime problem (the
             // extracted DLL failed to load), not a missing file.
             set_model_status(&status, format!("Model load FAILED: {e}"));
+            crate::diag::problem(crate::diag::Area::Inference, format!("model load failed: {e}"));
             // Drain audio so the sender never blocks, but emit nothing.
             while raw_rx.recv().is_ok() {}
             return;
